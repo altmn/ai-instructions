@@ -20,6 +20,7 @@ MAX_EVIDENCE_ITEMS = 100
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,179}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 ROLES = {"system", "developer", "agent", "tool_description"}
+EXPOSURE = {"startup_injected", "opened_during_task", "included_in_request"}
 MARKERS = {"**preserve as prose**", "(preserve this policy as prose.)"}
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+\S")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -134,6 +135,8 @@ def import_evidence(paths: list[Path], index: dict) -> tuple[dict, dict[str, str
         record = load_json(path)
         if type(record.get("schema")) is not int or record["schema"] != 1:
             raise AuditError("Supplied evidence requires schema 1.")
+        if record.get("scope") != "codebase":
+            raise AuditError("Supplied evidence must declare scope 'codebase' for internal coding-agent instructions.")
         records.append(record)
 
     exports = {}
@@ -169,13 +172,16 @@ def import_evidence(paths: list[Path], index: dict) -> tuple[dict, dict[str, str
             role = entry.get("role")
             if not isinstance(role, str) or role not in ROLES:
                 raise AuditError("Request role must be system, developer, agent, or tool_description.")
+            exposure = entry.get("exposure")
+            if not isinstance(exposure, str) or exposure not in EXPOSURE:
+                raise AuditError("Evidence exposure must be startup_injected, opened_during_task, or included_in_request.")
             has_source = "source" in entry
             if has_source == ("reference" in entry or "revision" in entry):
                 raise AuditError("A request instruction needs either a source or an external reference and revision.")
             digest = entry.get("sha256")
             if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
                 raise AuditError("A request instruction needs a lowercase SHA-256 digest of its source or export.")
-            result = {"request_id": request_id, "role": role, "sha256": digest}
+            result = {"request_id": request_id, "role": role, "exposure": exposure, "sha256": digest}
             if has_source:
                 source = object_value(entry["source"], "request instruction source")
                 if source.get("origin", "project") != "project":

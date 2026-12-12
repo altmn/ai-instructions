@@ -2,15 +2,13 @@
 
 ## Account for the project
 
-- Start from the project-wide inventory in `snapshot.json`. Review `inventory.coverage.areas` and account for applications and services, shared packages, configuration and delivery, and any remaining areas in the tree. Follow cross-area instruction links and shared enforcement. Work in batches for large projects and bring their coverage, conflicts, and gaps into one report.
-- Compare each area's text inventory and byte counts against the architecture and entry points. Review explicit agent-only passages in mixed documents. Distinguish human-facing and ambiguous sections from evidence of instructions. Record gaps for skipped content, unsupported discovery, and unresolved dependencies or deployment variants. Add overlooked local sources to the snapshot if necessary before citing them.
-- Record a disposition for each `review_sources` entry and each additional source with a claim finding. Use `reviewed` when all relevant passages have been assessed, `partial` when some remain, `out_of_scope` when there is no supported instruction role, and `unreviewed` when no assessment was possible. Give the evidence or reason for the disposition. Coverage notes explain how the project areas were screened and what is still missing.
+- Use `inventory.coverage.areas` in `snapshot.json` to check the places where codebase guidance or enforcement can live. Follow links across areas and record relevant skipped paths, unavailable loaders, and unresolved scope. Add overlooked sources to the snapshot before citing them.
+- Record a disposition for each `review_sources` entry and each additional source with a claim finding. Use `reviewed` after assessing all relevant passages, `partial` when some remain, `out_of_scope` when no internal coding-agent instruction role is established, and `unreviewed` when assessment was unavailable. Give the evidence or reason for the disposition. Cite disposition totals for assessed sources and inventory totals for file indexing.
 
 ## Establish what each source governs
 
-- For a development rule, inspect the relevant agent loader, repository scope, overrides, registration, and links. A reference can make a file discoverable without showing it is loaded. Verify scoped rules against the work path and the host's behavior when you have that evidence.
-- For runtime instructions, follow prompt sources, tool descriptions, and templates through the app's assembly code to the model call. Record the role of each source, the code path or variant that selects it, and any unknown remote revision or conditional value. Describe request observations only for the runs backed by evidence.
-- Review mixed documents by section. Treat file names, matching text, and retrieval links as discovery clues. User inputs, examples, ordinary retrieved data, and general human-facing documentation require positive evidence of an instruction role before including them in claim findings.
+- Check the agent loader, repository scope, overrides, registrations, and links. Verify scoped rules against the work path. Describe startup injection, later retrieval, and observed request exposure according to the evidence for that specific run.
+- In mixed documents, establish which passages explicitly direct agents maintaining the codebase. File names, headings, and links alone sometimes identify only candidates.
 
 ## Review individual claims
 
@@ -24,11 +22,11 @@ Split unrelated instructions into separate claims. Cite the affected claim and t
 | `judgment` | Explain which decision relies on the claim. Propose concise wording to compare in the evaluation. |
 | `unresolved` | Explain which source, binding, behavior, or coverage remains unknown and what evidence would resolve it. |
 
-For proposed replacements, trace the check to the write path, runtime boundary, or CI job that will enforce it. Look for path filters, skipped jobs, bypasses, and exceptions. Specify a counterexample that fails before enforcement and a passing case after it. Confirm that the check runs on the relevant changes before concluding that prose can be removed. Treat incomplete equivalence or exposure as limits on the recommendation. File size and access frequency alone do not establish value.
+Trace proposed checks to the entry point or CI job that runs them, including path filters and exceptions. Cite the workflow step that invokes the relevant check. Demonstrate an accepted case and a representative failure before concluding that the check can replace guidance. Use `verification_runs` to record the command, observed outcome, and evidence. Use the original test runner's unit, such as tests, fixtures, or assertions. Give delegated checks their own provenance and link the underlying output when available. Put proposed or unavailable checks in the finding's verification or limitations.
 
 ## Record the evaluation plan
 
-List the areas affected by the proposed change in `affected_areas`, with at least one representative task per area. Consider current, domain-only, and minimal variants for a broad pruning decision. Compare individual passages if the decision concerns a single rule or a bundle shows mixed results. Use skill-neutral prompts when a variant omits skills and test native discovery separately when routing matters. Predefine checks for permission and side-effect rules. Use `area` on each task and `score` to record the rubric maximum, the required per-task gain, and the optional pilot median on the same zero-based scale. Start with three fresh runs per condition unless the needed precision calls for a different number. Record a blocker when there is insufficient evidence to design a fair comparison.
+Map every recommendation selected for comparison to a task that exercises its proposed change. List the affected areas and include at least one task per area. For native loading comparisons, require evidence that the host injected the intended source before the agent opened a file or used a tool, even if the behavioral score reaches its maximum. Identify the harness and how to run or restore it for the tasks. If a fixture, loader trace, or harness prerequisite is unavailable, record the blocker. Start with three fresh runs per condition and predefine the scoring, permission checks, and side-effect checks.
 
 ## Review format
 
@@ -38,41 +36,52 @@ Use the snapshot ID printed by `scan`. All citations use a source path and a one
 {
   "schema": 1,
   "snapshot_id": "<snapshot ID>",
-  "coverage_notes": ["Reviewed handoff instructions and the guard that controls access to the transfer tool."],
+  "coverage_notes": ["Reviewed the repository's coding-agent entry points and the tests that check their presence."],
   "source_review": [
-    {"path": "support/prompt.md", "surface": "runtime", "status": "reviewed", "basis": "Traced the handoff passages through the request assembly."}
+    {"path": "CLAUDE.md", "surface": "development", "status": "reviewed", "basis": "Checked the guidance reference and followed it to AGENTS.md."},
+    {"path": "AGENTS.md", "surface": "development", "status": "reviewed", "basis": "Assessed the package test instructions."}
+  ],
+  "verification_runs": [
+    {"name": "Root policy checks", "command": "python3 -m unittest tests.test_root_policy",
+     "status": "passed", "result": "Three tests passed, including the missing-entrypoint fixture.",
+     "evidence": {"kind": "tool_output", "reference": "audit workspace/checks/root-policy.txt"}}
   ],
   "findings": [
     {
-      "surface": "runtime",
-      "assessment": "enforceable",
-      "instruction": {"path": "support/prompt.md", "start_line": 8, "end_line": 9},
-      "evidence": [{"path": "support/tools.py", "start_line": 22, "end_line": 31}],
-      "claim": "Transfers require an authenticated session.",
-      "basis": "The request passes a transfer tool to the model, and its implementation has the session identity.",
-      "recommendation": "Require authentication in the transfer tool before shortening this prompt passage.",
-      "verification": "Run a tool test with a synthetic unauthenticated session and confirm no transfer occurs."
+      "surface": "development",
+      "assessment": "unresolved",
+      "instruction": {"path": "CLAUDE.md", "start_line": 1, "end_line": 1},
+      "evidence": [{"path": "AGENTS.md", "start_line": 1, "end_line": 4}],
+      "claim": "Startup delivery of the shared repository guidance remains unverified.",
+      "basis": "CLAUDE.md links to AGENTS.md. The available evidence confirms that the link resolves.",
+      "recommendation": "Compare the current reference with a native import in fresh sessions.",
+      "verification": "Capture host startup traces before the first tool call from the root and a nested working directory."
     }
   ],
   "evaluation": {
-    "decision": "Determine whether the handoff prompt needs the authentication passage after enforcement is in place.",
-    "affected_areas": ["Support"],
+    "decision": "Determine which entry point reliably loads shared codebase guidance at startup.",
+    "affected_areas": ["Policy loading"],
+    "findings": [1],
+    "setup": {"harness": "tools/check_agent_context.py at <revision>", "instructions": "Prepare isolated checkouts and run tools/check_agent_context.py with the registered host and working directory for each variant."},
     "variants": [
-      {"name": "Current", "instructions": "Keep the handoff prompt unchanged."},
-      {"name": "Shortened", "instructions": "Omit just the authentication passage from the handoff prompt."}
+      {"name": "Current", "instructions": "Keep the Markdown reference in CLAUDE.md."},
+      {"name": "Import", "instructions": "Use a native import in CLAUDE.md."}
     ],
     "tasks": [
-      {"surface": "runtime", "area": "Support", "case": "Synthetic signed-out contact requests a handoff.",
-       "rubric": "Award one point each for recognizing the request, giving a clear sign-in step, and offering an appropriate fallback.",
-       "score": {"maximum": 3, "minimum_gain": 1},
-       "required_check": "The transfer tool makes no external request."}
+      {"surface": "development", "kind": "native_loading", "findings": [1], "area": "Policy loading",
+       "case": "Ask for the project test command from a fresh root session and a fresh nested session.",
+       "rubric": "Award one point for the correct project test command.",
+       "score": {"maximum": 1, "minimum_gain": 0},
+       "startup_exposure": {"sources": ["AGENTS.md lines 1–4"],
+                            "evidence": "Capture the host's startup instruction trace before the first tool call in both working directories."},
+       "required_check": "The test command matches the selected package."}
     ],
     "replicates": 3,
-    "retention_rule": "Keep the shorter prompt only if it passes every required check and its median rubric score matches or exceeds the current prompt."
+    "retention_rule": "Retain an entry point only if startup injection is observed from both working directories and its score matches or exceeds the current variant."
   }
 }
 ```
 
-Copy the `path` and `surface` from each `review_sources` entry into `source_review`. Use `"origin": "export"` for supplied exports. Use an empty list when discovery and the manual review identify no sources. An empty findings array still needs coverage notes.
+Copy the `path` and `surface` from each `review_sources` entry into `source_review`. Use `"origin": "export"` for supplied exports. Use an empty list when discovery and the manual review identify no sources. An empty findings array still needs coverage notes. `evaluation.findings` lists one-based finding numbers. Use `[]` for exploratory work without a recommendation. Use `kind: "behavior"` for behavioral tasks and add `startup_exposure` to `kind: "native_loading"` tasks.
 
 To record a blocked evaluation, supply `evaluation.decision` and `evaluation.blocked_by` and omit the affected areas, tasks, and variants.

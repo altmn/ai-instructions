@@ -15,9 +15,13 @@ ASSESSMENTS = {
     "preserved": "Protected by an explicit marker",
     "unresolved": "Unresolved",
 }
-SURFACES = {"development": "Development", "runtime": "Runtime"}
+SURFACES = {"development": "Development"}
 REVIEW_STATUSES = {"reviewed": "Reviewed", "partial": "Partly reviewed", "out_of_scope": "Outside instruction scope",
                    "unreviewed": "Unreviewed"}
+VERIFICATION_STATUSES = {"passed": "Passed", "failed": "Failed"}
+VERIFICATION_EVIDENCE = {"tool_output": "Tool output", "artifact": "Saved artifact",
+                         "delegated_summary": "Delegated summary"}
+TASK_KINDS = {"behavior": "Behavior", "native_loading": "Native loading"}
 
 
 def source_key(surface: str, source: dict) -> tuple[str, str, str]:
@@ -28,13 +32,10 @@ def discover_review_sources(snapshot: dict) -> list[dict]:
     counts = Counter()
     for row in snapshot["inventory"]["development"]:
         counts[source_key("development", row["source"])] += 1
-    for row in snapshot["runtime"]["findings"] + snapshot["runtime"]["gaps"]:
-        if row["kind"] not in {"scan_limit", "unsupported_source"}:
-            counts[source_key("runtime", row["source"])] += 1
     supplied = snapshot["supplied"]
     for row in supplied["exports"] + supplied["observations"]:
         if "source" in row:
-            counts[source_key("runtime", row["source"])] += 1
+            counts[source_key("development", row["source"])] += 1
     return [{"origin": origin, "path": path, "surface": surface, "signals": signals}
             for (origin, path, surface), signals in sorted(counts.items())]
 
@@ -56,8 +57,6 @@ def validate_finding(value: object, sources: dict, number: int) -> dict:
     surface = choice(row.get("surface"), SURFACES, "finding surface")
     assessment = choice(row.get("assessment"), ASSESSMENTS, "finding assessment")
     instruction = locator(row.get("instruction"), sources, f"finding {number} instruction")
-    if surface == "development" and instruction.get("origin") == "export":
-        raise AuditError(f"Finding {number} must classify a supplied prompt export as runtime.")
     refs = [locator(item, sources, f"finding {number} evidence")
             for item in array_value(row.get("evidence", []), "finding evidence", limit=24)]
     origin = instruction.get("origin", "project")
@@ -78,26 +77,58 @@ def validate_finding(value: object, sources: dict, number: int) -> dict:
                for field in ("claim", "basis", "recommendation", "verification")}}
 
 
-def validate_evaluation(value: object) -> dict:
+def finding_numbers(value: object, name: str, maximum: int) -> list[int]:
+    numbers = array_value(value, name, limit=maximum)
+    if any(type(number) is not int or not 1 <= number <= maximum for number in numbers):
+        raise AuditError(f"{name} must reference one-based finding numbers from this review.")
+    if len(set(numbers)) != len(numbers):
+        raise AuditError(f"{name} must contain distinct finding numbers.")
+    return numbers
+
+
+def validate_evaluation(value: object, *, findings_count: int = 0) -> dict:
     row = object_value(value, "evaluation")
     decision = text_field(row.get("decision"), "evaluation decision")
     blocked = row.get("blocked_by")
     if blocked is not None:
-        if row.get("tasks") or row.get("variants") or row.get("affected_areas"):
-            raise AuditError("A blocked evaluation must omit tasks, variants, and affected areas until it has the needed inputs.")
+        if any(field in row for field in ("tasks", "variants", "affected_areas", "setup", "findings")):
+            raise AuditError("A blocked evaluation must omit tasks, variants, areas, setup, and findings.")
         return {"decision": decision, "blocked_by": text_field(blocked, "evaluation blocker")}
 
+    selected = finding_numbers(row.get("findings"), "evaluation findings", findings_count)
+    setup = object_value(row.get("setup"), "evaluation setup")
+    setup = {field: text_field(setup.get(field), f"evaluation setup {field}")
+             for field in ("harness", "instructions")}
     tasks = []
     for entry in array_value(row.get("tasks"), "evaluation tasks", limit=12):
         task = object_value(entry, "evaluation task")
         validated = {"surface": choice(task.get("surface"), SURFACES, "task surface"),
+                     "kind": choice(task.get("kind"), TASK_KINDS, "task kind"),
                      **{field: text_field(task.get(field), f"task {field}")
                         for field in ("case", "rubric", "required_check")}}
+        if "findings" in task:
+            validated["findings"] = finding_numbers(task["findings"], "task findings", findings_count)
+        if validated["kind"] == "native_loading":
+            exposure = object_value(task.get("startup_exposure"), "native loading task startup_exposure")
+            sources = [text_field(source, "startup instruction source")
+                       for source in array_value(exposure.get("sources"), "startup exposure sources", limit=12)]
+            if not sources or len(set(sources)) != len(sources):
+                raise AuditError("A native loading task must identify distinct sources expected at startup.")
+            validated["startup_exposure"] = {
+                "sources": sources, "evidence": text_field(exposure.get("evidence"), "startup exposure evidence")}
+        elif "startup_exposure" in task:
+            raise AuditError("Only native loading tasks can declare a startup exposure pass condition.")
         if "area" in task:
             validated["area"] = text_field(task["area"], "task area")
         if "score" in task:
             validated["score"] = validate_score(task["score"])
         tasks.append(validated)
+    mapped = {number for task in tasks for number in task.get("findings", [])}
+    missing = sorted(set(selected) - mapped)
+    if missing:
+        raise AuditError(f"Evaluation findings need a task. Missing: {', '.join(map(str, missing))}.")
+    if mapped - set(selected):
+        raise AuditError("Task findings must belong to the declared evaluation findings.")
     variants = []
     for entry in array_value(row.get("variants"), "evaluation variants", limit=8):
         variant = object_value(entry, "evaluation variant")
@@ -107,7 +138,8 @@ def validate_evaluation(value: object) -> dict:
     replicates = row.get("replicates")
     if type(replicates) is not int or not 1 <= replicates <= 20:
         raise AuditError("Evaluation replicates must be an integer from 1 to 20.")
-    result = {"decision": decision, "tasks": tasks, "variants": variants, "replicates": replicates,
+    result = {"decision": decision, "findings": selected, "setup": setup,
+              "tasks": tasks, "variants": variants, "replicates": replicates,
               "retention_rule": text_field(row.get("retention_rule"), "evaluation retention rule")}
     if "affected_areas" in row:
         areas = [text_field(area, "affected area") for area in array_value(row["affected_areas"], "affected areas", limit=12)]
@@ -145,14 +177,13 @@ def validate_source_reviews(value: object, snapshot: dict, findings: list[dict])
     findings_keys = {source_key(row["surface"], row["instruction"]) for row in findings}
     sources = snapshot["sources"]
     reviews = {}
-    for entry in array_value(value, "source_review", limit=2 * len(sources["project"]) + len(sources["export"])):
+    for entry in array_value(value, "source_review", limit=len(sources["project"]) + len(sources["export"])):
         row = object_value(entry, "source review")
         surface = choice(row.get("surface"), SURFACES, "source review surface")
         status = choice(row.get("status"), REVIEW_STATUSES, "source review status")
         origin, path = row.get("origin", "project"), row.get("path")
-        if (origin not in ("project", "export") or not isinstance(path, str) or path not in sources[origin]
-                or (origin == "export" and surface != "runtime")):
-            raise AuditError("A source review must identify an indexed instruction source on the appropriate surface.")
+        if origin not in ("project", "export") or not isinstance(path, str) or path not in sources[origin]:
+            raise AuditError("A source review must identify an indexed instruction source.")
         key = (origin, path, surface)
         if key in reviews:
             raise AuditError(f"Source review repeats {path} for {surface}.")
@@ -167,6 +198,22 @@ def validate_source_reviews(value: object, snapshot: dict, findings: list[dict])
     return [reviews[key] for key in sorted(reviews)]
 
 
+def validate_verification_runs(value: object) -> list[dict]:
+    result = []
+    for entry in array_value(value, "verification_runs"):
+        row = object_value(entry, "verification run")
+        evidence = object_value(row.get("evidence"), "verification run evidence")
+        kind = choice(evidence.get("kind"), VERIFICATION_EVIDENCE, "verification run evidence kind")
+        run = {"name": text_field(row.get("name"), "verification run name"),
+               "status": choice(row.get("status"), VERIFICATION_STATUSES, "verification run status"),
+               "result": text_field(row.get("result"), "verification run result"),
+               "evidence": {"kind": kind, "reference": text_field(evidence.get("reference"), "verification run reference")}}
+        if "command" in row or kind == "tool_output":
+            run["command"] = text_field(row.get("command"), "verification run command")
+        result.append(run)
+    return result
+
+
 def validate_review(review: dict, snapshot: dict) -> dict:
     if type(review.get("schema")) is not int or review["schema"] != 1:
         raise AuditError("The review requires schema 1.")
@@ -178,9 +225,11 @@ def validate_review(review: dict, snapshot: dict) -> dict:
     findings = [validate_finding(value, snapshot["sources"], number)
                 for number, value in enumerate(array_value(review.get("findings"), "findings", limit=32_000), 1)]
     result = {"schema": 1, "snapshot_id": review["snapshot_id"], "coverage_notes": notes, "findings": findings,
-              "evaluation": validate_evaluation(review.get("evaluation"))}
+              "evaluation": validate_evaluation(review.get("evaluation"), findings_count=len(findings))}
     if "review_sources" in snapshot or "source_review" in review:
         result["source_review"] = validate_source_reviews(review.get("source_review"), snapshot, findings)
+    if "verification_runs" in review:
+        result["verification_runs"] = validate_verification_runs(review["verification_runs"])
     return result
 
 
@@ -198,34 +247,46 @@ def cite(source: dict) -> str:
 
 def render_report(snapshot: dict, review: dict) -> str:
     inventory = snapshot["inventory"]
+    coverage = inventory["coverage"]
     findings = review["findings"]
-    gaps = len(inventory["gaps"]) + len(snapshot["runtime"]["gaps"])
+    gaps = len(inventory["gaps"])
     observed = sum(row["status"] == "observed_in_supplied_request" for row in snapshot["supplied"]["observations"])
-    whole_project = inventory["coverage"]["scope"] == "."
+    whole_project = coverage["scope"] == "."
     scope = inventory["root"] if whole_project else inventory["target"]
-    lines = ["# AI instruction audit", "", f"{'Project root' if whole_project else 'Scanned directory'}: {inline(scope)}", ""]
+    lines = ["# Codebase agent instruction audit", "",
+             f"{'Project root' if whole_project else 'Scanned directory'}: {inline(scope)}", ""]
     if inventory["target"] != scope:
         lines.extend([f"Requested starting directory: {inline(inventory['target'])}", ""])
-    lines.extend([
-             f"Snapshot: `{snapshot['snapshot_id']}`", "",
-             f"The inventory contains {len(inventory['files'])} file records. Discovery identified "
-             f"{len(inventory['development'])} development and {len(snapshot['runtime']['findings'])} runtime signals. "
-             f"Supplied requests substantiate {observed} observations. The audit recorded {gaps} discovery gaps.", "",
-             "## Review coverage", ""])
+    lines.extend([f"Snapshot: `{snapshot['snapshot_id']}`", "",
+                  f"The scanner indexed {coverage['utf8_files']:,} UTF-8 text files from "
+                  f"{len(inventory['files']):,} file records and reported {len(inventory['development']):,} "
+                  "development instruction signals.", ""])
+    if tracked := coverage["git"].get("tracked"):
+        lines.extend([f"Git tracks {tracked['files']:,} paths. The scanner hashed {tracked['hashed']:,}, "
+                      f"indexed {tracked['utf8_files']:,} as UTF-8 text and recorded {tracked['missing']:,} "
+                      "without an inventory entry. Other file records describe local content.", ""])
+    lines.extend([f"The scanner matched {observed:,} instruction references in supplied traces. The inventory "
+                  f"records {gaps:,} gaps and exclusions. See [Evidence](EVIDENCE.md#discovery-gaps) for the breakdown.", "",
+                  "## Review coverage", ""])
     if "source_review" in review:
         counts = Counter(row["status"] for row in review["source_review"])
-        lines.extend([" | ".join(f"{label}: {counts[key]}" for key, label in REVIEW_STATUSES.items()), ""])
+        lines.extend([f"The source review records dispositions for {sum(counts.values()):,} instruction sources.",
+                      " | ".join(f"{label}: {counts[key]:,}" for key, label in REVIEW_STATUSES.items()), ""])
         if counts["partial"] or counts["unreviewed"]:
             lines.extend(["The claim review is incomplete. See [Evidence](EVIDENCE.md) for source dispositions.", ""])
-    if inventory["coverage"]["status"] == "partial" or snapshot["runtime"]["gaps"]:
+    if coverage["status"] == "partial":
         lines.extend(["Discovery has unresolved coverage gaps. See [Evidence](EVIDENCE.md) for affected paths.", ""])
+    if runs := review.get("verification_runs"):
+        lines.extend([f"See [verification runs](EVIDENCE.md#verification-runs) for the recorded results and provenance of "
+                      f"{len(runs):,} checks.", ""])
     lines.extend([*(f"- {inline(note)}" for note in review["coverage_notes"]), "", "## Recommendations", ""])
     if not findings:
         lines.extend(["The review recorded no claim findings for the inspected scope.", ""])
     for number, finding in enumerate(findings, 1):
         lines.extend([f"{number}. **{inline(finding['claim'])}** · {cite(finding['instruction'])}",
                       f"   {ASSESSMENTS[finding['assessment']]}. {inline(finding['basis'])}",
-                      f"   {inline(finding['recommendation'])} Verify with {inline(finding['verification'])}", ""])
+                      f"   {inline(finding['recommendation'])}", "",
+                      f"   **Proposed verification** · {inline(finding['verification'])}", ""])
     lines.extend(["[Evidence](EVIDENCE.md) · [Evaluation plan](EVALUATION-PLAN.md)", ""])
     return "\n".join(lines)
 
@@ -244,26 +305,29 @@ def render_evidence(snapshot: dict, review: dict) -> str:
             name = "Root files" if area["path"] == "." else inline(area["path"])
             lines.append(f"| {name} | {area['files']} | {area['utf8_files']} | {area['bytes_hashed']:,} | {area['gaps']} |")
         lines.append("")
-    lines.extend(["## Discovery gaps", ""])
-    gaps = inventory["gaps"] + snapshot["runtime"]["gaps"]
-    for gap in gaps[:50]:
-        source = gap.get("source")
-        place = cite(source) if source else inline(gap.get("path", "Project scope"))
-        lines.append(f"- {place} · {inline(gap['reason'])}")
-    if len(gaps) > 50:
-        lines.append(f"- {len(gaps) - 50} more in the snapshot.")
-    if not gaps:
-        lines.append("The discovery tools recorded no gaps in the scanned scope.")
-    lines.extend(["", "## Supplied request evidence", ""])
+    lines.extend(render_gaps(inventory["gaps"]))
+    lines.extend(["## Supplied request evidence", ""])
     observations = snapshot["supplied"]["observations"]
     if not observations:
         lines.append("No request observations were supplied.")
     for observation in observations[:50]:
         location = cite(observation["source"]) if "source" in observation else inline(observation.get("reference", "Source unavailable"))
         status = observation.get("reason", "Source and digest matched the supplied request.")
-        lines.append(f"- {inline(observation['request_id'])} · {location} · {inline(observation['role'])}. {inline(status)}")
+        exposure = observation["exposure"].replace("_", " ")
+        lines.append(f"- {inline(observation['request_id'])} · {location} · {inline(observation['role'])} "
+                     f"· {inline(exposure)}. {inline(status)}")
     if len(observations) > 50:
         lines.append(f"- {len(observations) - 50} more in the snapshot.")
+    lines.extend(["", "## Verification runs", ""])
+    runs = review.get("verification_runs", [])
+    if not runs:
+        lines.append("No verification runs were recorded.")
+    for run in runs:
+        evidence = run["evidence"]
+        lines.append(f"- **{inline(run['name'])}** · {VERIFICATION_STATUSES[run['status']]}. {inline(run['result'])}")
+        if "command" in run:
+            lines.append(f"  - Command: {inline(run['command'])}")
+        lines.append(f"  - {VERIFICATION_EVIDENCE[evidence['kind']]}: {inline(evidence['reference'])}")
     if source_reviews := review.get("source_review"):
         files = {item["path"]: item["bytes"] for item in inventory["files"]}
         lines.extend(["", "## Instruction source review", ""])
@@ -281,32 +345,73 @@ def render_evidence(snapshot: dict, review: dict) -> str:
     return "\n".join(lines)
 
 
+def render_gaps(gaps: list[dict]) -> list[str]:
+    lines = ["## Discovery gaps", ""]
+    if not gaps:
+        return [*lines, "Discovery recorded no gaps or exclusions.", ""]
+    groups = {"Tracked paths": [], "Other discovery gaps": [], "Expected exclusions on other paths": []}
+    for gap in gaps:
+        group = ("Tracked paths" if gap.get("tracked") else
+                 "Expected exclusions on other paths" if gap.get("intentional") else "Other discovery gaps")
+        groups[group].append(gap)
+    lines.extend([*(f"- {group}: {len(rows):,}" for group, rows in groups.items()), ""])
+    remaining = 50
+    for group, rows in groups.items():
+        if not rows or not remaining:
+            continue
+        lines.extend([f"### {group}", ""])
+        for gap in rows[:remaining]:
+            source = gap.get("source")
+            place = cite(source) if source else inline(gap.get("path", "Project scope"))
+            prefix = "Expected exclusion. " if gap.get("intentional") else ""
+            lines.append(f"- {place} · {prefix}{inline(gap['reason'])}")
+        remaining -= min(remaining, len(rows))
+        lines.append("")
+    if omitted := len(gaps) - (50 - remaining):
+        lines.extend([f"The [snapshot](../snapshot.json) records {omitted:,} additional gaps and exclusions.", ""])
+    return lines
+
+
 def render_evaluation(evaluation: dict) -> str:
     lines = ["# Evaluation plan", "", "Status: unrun.", "", f"Decision: {inline(evaluation['decision'])}", ""]
     if "blocked_by" in evaluation:
         return "\n".join([*lines, f"Needed to make a runnable plan: {inline(evaluation['blocked_by'])}", ""])
     if "affected_areas" in evaluation:
         lines.extend(["Affected areas: " + ", ".join(inline(area) for area in evaluation["affected_areas"]), ""])
+    if evaluation["findings"]:
+        lines.extend(["Findings under evaluation: " + ", ".join(map(str, evaluation["findings"])), ""])
+    else:
+        lines.extend(["Research comparison. No report recommendations depend on this plan.", ""])
+    setup = evaluation["setup"]
+    lines.extend(["## Harness and setup", "", f"- Harness: {inline(setup['harness'])}",
+                  f"- Setup: {inline(setup['instructions'])}", ""])
     lines.extend(["## Variants", "", *(f"- **{inline(item['name'])}** · {inline(item['instructions'])}"
                                          for item in evaluation["variants"]), "", "## Tasks and scoring", ""])
     for task in evaluation["tasks"]:
         area = f" · {inline(task['area'])}" if "area" in task else ""
         lines.extend([f"- **{SURFACES[task['surface']]}**{area} · {inline(task['case'])}",
                       f"  - Rubric: {inline(task['rubric'])}", f"  - Required check: {inline(task['required_check'])}"])
+        if task.get("findings"):
+            lines.append("  - Report findings: " + ", ".join(map(str, task["findings"])))
+        if exposure := task.get("startup_exposure"):
+            sources = ", ".join(map(inline, exposure["sources"]))
+            lines.append(f"  - Required startup exposure: {sources}. {inline(exposure['evidence'])}")
         if "score" in task:
             score = task["score"]
-            lines.append(f"  - Score range: 0–{score['maximum']}. Minimum gain: {score['minimum_gain']} points.")
+            gain = score["minimum_gain"]
+            lines.append(f"  - Score range: 0–{score['maximum']}. Minimum gain: {gain} {'point' if gain == 1 else 'points'}.")
             if "pilot_baseline" in score:
                 lines.append(f"  - Pilot baseline median: {score['pilot_baseline']} points.")
     lines.extend(["", "## Run protocol", "",
                   "- Calibrate with excluded pilot runs. Make sure the scoring range leaves room for the required gain and that executable probes reject representative failures.",
                   f"- Before scored runs, register the tasks, variants, rubric, and retention rule: {inline(evaluation['retention_rule'])}",
-                  f"- Run {evaluation['replicates']} fresh, isolated replicates per task and variant in the project's harness. Pin the starting revision, model, settings, tool access, task inputs, and checks. Record the exact instruction revision for each variant.",
-                  "- Check transcripts or sanitized requests for instructions injected, opened, or sent. Record sources that were merely available and any unintended exposure. Capture responses and tool calls for runtime tasks using synthetic inputs.",
+                  f"- Run {evaluation['replicates']} fresh, isolated replicates per task and variant using the setup above. Pin the starting revision, model, settings, tool access, task inputs, and checks. Record the exact instruction revision for each variant.",
+                  "- Record startup injection before agent reads, sources opened during the task, and sources that were merely available as separate observations. Record any unintended exposure.",
                   "- Give an independent grader the rubric and anonymized outputs with condition identifiers removed. Run the same executable probes on all outputs, including isolated permission and side-effect checks where relevant.",
                   "- Keep run records, artifacts, and scores in the private workspace so the inputs and executable checks can be replayed.", "",
                   "## Decision and limitations", "",
                   "- Report scores, required checks, and observed exposure per task and variant. Apply the retention rule per affected task so gains in one area cannot cancel regressions in another.",
+                  "- For a native loading task, a candidate qualifies only when the expected sources are observed at startup in every scored run. Later successful reads cannot satisfy the startup condition.",
                   "- Mark the comparison inconclusive where missing exposure, contamination, or score ceilings prevent testing the rule. Limit conclusions to the tasks and conditions tested.",
                   "- If a bundle shows a gain, run a fresh comparison that varies the rule or section on its own before attributing the gain to that passage.",
                   "- Confirm the exact final instruction set on the affected tasks when the proposed wording changes after the original trials.", ""])

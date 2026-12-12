@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-instructions",
-  "version": "0.3.1",
-  "description": "Audit the instructions that development agents and AI applications receive and address the findings.",
+  "version": "0.4.0",
+  "description": "Audit and improve internal instructions for agents working on a codebase.",
   "author": {
     "name": "Alex Allen",
     "url": "https://github.com/altmn"
@@ -16,8 +16,8 @@
       "requires_local_executor": true,
       "interface": {
         "displayName": "AI Instructions",
-        "shortDescription": "Audit and improve AI instructions",
-        "longDescription": "Audit repository rules, skills, runtime prompts, and model policies without editing the project. Apply verified fixes, move enforceable rules into code or tests, and use blinded evaluation to decide which guidance to keep. The skills require a desktop environment with access to the target project and Python 3.10 or newer.",
+        "shortDescription": "Audit and improve coding-agent instructions",
+        "longDescription": "Audit internal repository rules, scoped instructions, skills, and coding-agent configuration without editing the project. Apply verified fixes, move enforceable rules into code or tests, and use blinded evaluation to decide which guidance to keep. The skills require a desktop environment with access to the target project and Python 3.10 or newer.",
         "developerName": "Alex Allen",
         "category": "Developer Tools",
         "capabilities": ["Instruction audits", "Verified fixes", "Blinded evaluation"],
@@ -26,14 +26,14 @@
         "privacyPolicyURL": "https://github.com/altmn/ai-instructions/blob/master/PRIVACY.md",
         "termsOfServiceURL": "https://github.com/altmn/ai-instructions/blob/master/TERMS.md",
         "defaultPrompt": [
-          "Audit the development and runtime instructions in this repository.",
-          "Trace the instruction sources used by this app and identify evidence gaps.",
+          "Audit the internal coding-agent instructions in this repository.",
+          "Trace how coding agents receive the repository's instructions and identify evidence gaps.",
           "Address the audit findings and verify the checks that replace prose."
         ]
       },
       "review": {
         "prompts": [
-          "Audit the development and runtime instructions in this repository.",
+          "Audit the internal coding-agent instructions in this repository.",
           "Use $ai-instructions:fix to address the audit findings and verify the checks that replace prose."
         ],
         "commerce": false,
@@ -41,7 +41,7 @@
       },
       "publication": {
         "countries": [],
-        "release_notes": "Removes per-file and total byte caps from project audits so large source files can be scanned and verified."
+        "release_notes": "Focuses audits on internal coding-agent guidance and strengthens coverage, verification evidence, and evaluation plans."
       }
     }
   }

@@ -1,4 +1,4 @@
-"""Prepare, render, and locate read-only instruction audits."""
+"""Prepare, render, and locate read-only coding-agent instruction audits."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ from inventory import (
     project_directory, read_member,
 )
 from report import discover_review_sources, render_evaluation, render_evidence, render_report, validate_review
-from runtime_discovery import discover_runtime
 from storage import new_workspace, report_stores
 
 
+SNAPSHOT_SCHEMA = 2
 SNAPSHOT_LIMIT = 96 * 1024 * 1024
 REVIEW_LIMIT = 48 * 1024 * 1024
 
@@ -60,8 +60,8 @@ def scan(args: argparse.Namespace) -> dict:
     inventory, contents = collect(args.target, extra_paths=args.extra_path, repository_root=args.repository_root)
     sources = index_sources(inventory, contents)
     supplied, exports = import_evidence(args.evidence, sources)
-    runtime = discover_runtime(contents)
-    snapshot = {"schema": 1, "inventory": inventory, "runtime": runtime, "sources": sources, "supplied": supplied}
+    snapshot = {"schema": SNAPSHOT_SCHEMA, "scope": "codebase", "inventory": inventory,
+                "sources": sources, "supplied": supplied}
     snapshot["review_sources"] = discover_review_sources(snapshot)
     snapshot["snapshot_id"] = snapshot_digest(snapshot)
     root = Path(inventory["root"])
@@ -75,8 +75,7 @@ def scan(args: argparse.Namespace) -> dict:
             raise AuditError("The snapshot exceeds the supported whole-project size and cannot be validated.")
     return {"workspace": str(output), "snapshot": str(output / "snapshot.json"), "snapshot_id": snapshot["snapshot_id"],
             "files": len(inventory["files"]), "development_signals": len(inventory["development"]),
-            "runtime_signals": len(runtime["findings"]), "review_sources": len(snapshot["review_sources"]),
-            "discovery_gaps": len(inventory["gaps"]) + len(runtime["gaps"]),
+            "review_sources": len(snapshot["review_sources"]), "discovery_gaps": len(inventory["gaps"]),
             "supplied_observations": len(supplied["observations"])}
 
 
@@ -85,8 +84,9 @@ def checked_snapshot(path: Path) -> dict:
 
 
 def validate_snapshot(snapshot: dict) -> dict:
-    if type(snapshot.get("schema")) is not int or snapshot["schema"] != 1:
-        raise AuditError("Use a schema 1 snapshot produced by scan.")
+    if (type(snapshot.get("schema")) is not int or snapshot["schema"] != SNAPSHOT_SCHEMA
+            or snapshot.get("scope") != "codebase" or "runtime" in snapshot):
+        raise AuditError("Rescan the target with the current audit skill to create a codebase-scope snapshot.")
     identifier = snapshot.pop("snapshot_id", None)
     if identifier != snapshot_digest(snapshot):
         raise AuditError("The snapshot identity does not match its contents. Rescan the target.")
@@ -100,6 +100,7 @@ def render(args: argparse.Namespace) -> dict:
     candidate = args.review or workspace / "review.json"
     review = validate_review(load_json(candidate, limit=REVIEW_LIMIT), snapshot)
     root = Path(snapshot["inventory"]["root"]).resolve()
+    verify_review_inputs(workspace, root, snapshot, review)
     with output_directory(root, workspace / "report", allow_tracked=args.allow_tracked_output) as output:
         write_text(output / "REPORT.md", render_report(snapshot, review))
         write_text(output / "EVIDENCE.md", render_evidence(snapshot, review))
@@ -193,7 +194,8 @@ def parser() -> argparse.ArgumentParser:
     scanner.add_argument("target", type=Path, help="Project directory or a starting directory in a Git project.")
     scanner.add_argument("--repository-root", type=Path, help="Audit this entire containing root for a project without Git metadata.")
     scanner.add_argument("--extra-path", action="append", type=Path, default=[], help="Additional source path inside the repository.")
-    scanner.add_argument("--evidence", action="append", type=Path, default=[], help="A sanitized JSON request trace or prompt export.")
+    scanner.add_argument("--evidence", action="append", type=Path, default=[],
+                         help="A sanitized JSON trace or export of internal coding-agent instructions.")
     scanner.add_argument("--output", type=Path, help="New audit directory, with an existing parent.")
     scanner.add_argument("--allow-tracked-output", action="store_true",
                          help="Allow a project output path when explicitly requested by the maintainer.")

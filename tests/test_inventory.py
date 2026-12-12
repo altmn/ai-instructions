@@ -1,6 +1,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -71,10 +72,11 @@ class InventoryTest(unittest.TestCase):
             inventory.collect(scoped.parent, repository_root=self.root / "apps")
 
     def test_mixed_documents_keep_only_evidenced_section_as_candidate(self):
-        self.write("README.md", "# Human setup\nInstall the app.\n## Instructions for AI agents\n"
+        self.write("README.md", "# Human setup\nInstall the app.\n## Instructions for coding agents\n"
                    "Use structured output.\n### Further guidance\nEscalate uncertain writes.\n"
                    "## Manual testing\nCompare colors.\n")
-        self.write("docs/design.md", "# Design decisions\nFor readers.\n## Agent-Facing instructions\nReview the rationale.\n")
+        self.write("docs/design.md", "# Design decisions\nFor readers.\n"
+                   "## Development agent guidance\nReview the rationale.\n")
 
         result, _ = inventory.collect(self.root)
         findings = {row["source"]["path"]: row for row in result["development"]}
@@ -82,6 +84,31 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(finding["status"], "candidate")
         self.assertEqual(finding["source"], {"path": "README.md", "start_line": 3, "end_line": 6})
         self.assertEqual(findings["docs/design.md"]["source"], {"path": "docs/design.md", "start_line": 3, "end_line": 4})
+
+    def test_git_index_coverage_separates_tracked_gaps_from_local_paths(self):
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(self.root), *arguments], check=True,
+                           capture_output=True, timeout=5)
+
+        git("init", "--quiet")
+        self.write("AGENTS.md", "Run project checks.\n")
+        self.write(".env.example", "FIXTURE_ONLY=1\n")
+        self.write("build/checked-in.txt", "Intentionally omitted generated output.\n")
+        removed = self.write("removed.md", "Document deleted in working tree.\n")
+        git("add", "--", "AGENTS.md", ".env.example", "build/checked-in.txt", "removed.md")
+        removed.unlink()
+        self.write("tmp/.env.local", "FIXTURE_ONLY=1\n")
+
+        result, _ = inventory.collect(self.root)
+        records = {row["path"]: row for row in result["files"]}
+        gaps = {row["path"]: row for row in result["gaps"]}
+        self.assertEqual(result["coverage"]["git"]["tracked"],
+                         {"files": 4, "hashed": 1, "utf8_files": 1, "missing": 2})
+        self.assertTrue(records["AGENTS.md"]["tracked"])
+        self.assertTrue(gaps[".env.example"]["tracked"])
+        self.assertTrue(gaps["build"]["tracked"])
+        self.assertTrue(gaps["removed.md"]["tracked"])
+        self.assertFalse(gaps["tmp/.env.local"].get("tracked", False))
 
     def test_explicit_project_root_includes_siblings_without_treating_examples_as_imports(self):
         self.write("CLAUDE.md", """# Notes

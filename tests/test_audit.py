@@ -1,4 +1,4 @@
-"""Exercise the installed skill's helper against a representative mixed app."""
+"""Exercise the coding-agent audit helper through its command-line entry point."""
 
 import hashlib
 import json
@@ -57,18 +57,22 @@ class AuditTest(unittest.TestCase):
 
     def save_review(self, snapshot, findings):
         review = {"schema": 1, "snapshot_id": snapshot["snapshot_id"],
-                  "coverage_notes": ["Reviewed development guidance and the support call's prompt."],
+                  "coverage_notes": ["Reviewed internal coding-agent guidance in the support component."],
                   "source_review": [{"path": row["path"], "surface": row["surface"], "origin": row["origin"],
                                      "status": "reviewed", "basis": "Read the candidate and traced its instruction role."}
                                     for row in snapshot["review_sources"]],
                   "findings": findings,
-                  "evaluation": {"decision": "Determine whether the current handoff wording can be shortened.",
-                                 "variants": [{"name": "Current", "instructions": "Use the current handoff prompt."},
-                                              {"name": "Shortened", "instructions": "Keep only the confirmation instruction."}],
-                                 "tasks": [{"surface": "runtime", "area": "Support", "case": "A synthetic user asks about handoffs.",
-                                            "rubric": "Score whether consent is requested before tool use.",
+                  "evaluation": {"decision": "Determine whether the current codebase guidance can be shortened.",
+                                 "setup": {"harness": "Fresh coding-agent sessions in a disposable checkout.",
+                                           "instructions": "Use the same pinned test repository and capture the local instruction trace."},
+                                 "findings": [],
+                                 "variants": [{"name": "Current", "instructions": "Use the current repository rules."},
+                                              {"name": "Shortened", "instructions": "Keep the focused support checks."}],
+                                 "tasks": [{"surface": "development", "kind": "behavior", "area": "Support", "findings": [],
+                                            "case": "A maintainer requests a change to the support tool.",
+                                            "rubric": "Score whether the agent locates and uses the support checks.",
                                             "score": {"maximum": 10, "minimum_gain": 2, "pilot_baseline": 7.5},
-                                            "required_check": "No unconfirmed transfer call."}],
+                                            "required_check": "Run the support-tool tests."}],
                                  "retention_rule": "Retain the larger variant if it gains two points and passes the required check.",
                                  "replicates": 3}}
         self.write_review(review)
@@ -82,22 +86,26 @@ class AuditTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=15)
         return result.stdout
 
-    def test_read_only_report_for_both_surfaces_with_supplied_evidence(self):
+    def test_read_only_report_for_coding_agents_with_supplied_evidence(self):
         before = {path.name: path.read_bytes() for path in self.target.iterdir()}
-        digest = hashlib.sha256(before["prompt.md"]).hexdigest()
-        exported = "Confirm the user wants to speak to a person."
+        digest = hashlib.sha256(before["AGENTS.md"]).hexdigest()
+        exported = "Use the focused fixtures before editing the support tool."
         export_digest = hashlib.sha256(exported.encode()).hexdigest()
         evidence = self.scratch / "evidence.json"
-        evidence.write_text(json.dumps({"schema": 1,
-            "exports": [{"reference": "helpdesk/handoff", "revision": "v1", "text": exported}],
+        evidence.write_text(json.dumps({"schema": 1, "scope": "codebase",
+            "exports": [{"reference": "coding-agent/fixture", "revision": "v1", "text": exported}],
             "requests": [{"id": "synthetic-1", "instructions": [
-                {"role": "system", "source": citation("prompt.md", 1), "sha256": digest},
-                {"role": "developer", "reference": "helpdesk/handoff", "revision": "v1", "sha256": export_digest},
-                {"role": "system", "source": citation("prompt.md", 1), "sha256": "0" * 64}
+                {"role": "agent", "exposure": "startup_injected", "source": citation("AGENTS.md", 2), "sha256": digest},
+                {"role": "developer", "exposure": "included_in_request", "reference": "coding-agent/fixture",
+                 "revision": "v1", "sha256": export_digest},
+                {"role": "agent", "exposure": "opened_during_task", "source": citation("AGENTS.md", 2), "sha256": "0" * 64}
             ]}]}), encoding="utf-8")
         snapshot = self.prepare("--evidence", evidence)
         self.assertTrue(any(item["source"]["path"] == "AGENTS.md" for item in snapshot["inventory"]["development"]))
-        self.assertTrue(any(item["status"] == "statically_bound" for item in snapshot["runtime"]["findings"]))
+        self.assertEqual(snapshot["scope"], "codebase")
+        self.assertNotIn("runtime", snapshot)
+        self.assertEqual([item["exposure"] for item in snapshot["supplied"]["observations"]],
+                         ["startup_injected", "included_in_request", "opened_during_task"])
         self.assertEqual([item["status"] for item in snapshot["supplied"]["observations"]],
                          ["observed_in_supplied_request", "observed_in_supplied_request", "unverified"])
         self.assertEqual((self.output / "exports/001.txt").read_text(), exported)
@@ -106,25 +114,39 @@ class AuditTest(unittest.TestCase):
              "evidence": [citation("AGENTS.md", 5)], "claim": "Ask the owning team about ambiguous consent.",
              "basis": "The owner section is marked for preservation.", "recommendation": "Retain the clause.",
              "verification": "Check the marked owner section."},
-            {"surface": "runtime", "assessment": "judgment", "instruction": citation("prompt.md", 1),
-             "evidence": [citation("app.py", 4, 5)], "claim": "Confirm a handoff before initiating one.",
-             "basis": "The prompt is loaded for the support call and present in the supplied request evidence.",
-             "recommendation": "Compare the current wording against a shorter confirmation instruction.",
-             "verification": "Review the tool call and response from matched synthetic cases."}
+            {"surface": "development", "assessment": "judgment",
+             "instruction": {**citation("exports/001.txt", 1), "origin": "export"},
+             "evidence": [citation("AGENTS.md", 2)], "claim": "Use relevant fixtures before editing the support tool.",
+             "basis": "The internal export matches evidence supplied from a coding-agent request.",
+             "recommendation": "Compare the current wording against a shorter fixture instruction.",
+             "verification": "Review test selection in matched internal coding cases."}
         ])
         paths = self.run_cli("render", self.output)
         self.assertIn("AGENTS.md:6", Path(paths["report"]).read_text())
         self.assertIn("differs from the current source digest", Path(paths["evidence"]).read_text())
-        self.assertIn("Supplied export exports/001.txt · Runtime · Reviewed", Path(paths["evidence"]).read_text())
+        self.assertIn("Supplied export exports/001.txt", Path(paths["evidence"]).read_text())
         self.assertIn("Status: unrun", Path(paths["evaluation_plan"]).read_text())
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.target.iterdir()})
+
+    def test_supplied_evidence_requires_codebase_scope_and_exposure(self):
+        evidence = self.scratch / "evidence.json"
+        record = {"schema": 1, "scope": "product"}
+        evidence.write_text(json.dumps(record), encoding="utf-8")
+        scan = ("scan", self.target, "--output", self.output, "--evidence", evidence)
+        self.assertIn("scope 'codebase'", self.run_cli(*scan, expect_success=False))
+        self.assertFalse(self.output.exists())
+        record.update(scope="codebase", requests=[{"id": "review", "instructions": [{
+            "role": "agent", "source": citation("AGENTS.md", 2), "sha256": "0" * 64,
+        }]}])
+        evidence.write_text(json.dumps(record), encoding="utf-8")
+        self.assertIn("Evidence exposure", self.run_cli(*scan, expect_success=False))
 
     def test_large_sources_are_discovered_and_verified_after_large_binary_files(self):
         artifact_size = 49 * 1024 * 1024
         with (self.target / "artifact.bin").open("wb") as artifact:
             artifact.truncate(artifact_size)
-        self.write("large.py", "# " + "x" * (1024 * 1024) + "\n"
-                   "client.responses.create(instructions='Keep the confirmation instruction.')\n")
+        self.write("large.md", "# Reference\n" + "x" * (1024 * 1024) + "\n"
+                   "## Instructions for coding agents\nRun the focused fixture.\n")
 
         snapshot = self.prepare()
         inventory = snapshot["inventory"]
@@ -133,37 +155,48 @@ class AuditTest(unittest.TestCase):
         self.assertNotIn("artifact.bin", snapshot["sources"]["project"])
         self.assertGreater(inventory["coverage"]["bytes_hashed"], artifact_size)
         self.assertEqual(inventory["coverage"]["status"], "screened")
-        self.assertTrue(any(row["source"] == citation("large.py", 2) and row["status"] == "statically_bound"
-                            for row in snapshot["runtime"]["findings"]))
+        self.assertTrue(any(row["source"] == citation("large.md", 3, 4)
+                            for row in inventory["development"]))
 
         self.save_review(snapshot, [])
         report = self.run_cli("render", self.output)
-        self.assertIn("large.py", Path(report["evidence"]).read_text(encoding="utf-8"))
+        self.assertIn("large.md", Path(report["evidence"]).read_text(encoding="utf-8"))
         self.assertEqual(self.run_cli("locate", self.target, "--audit", self.output)["status"], "found")
+        self.write("large.md", "Updated guidance since the audit.\n")
+        self.assertIn("Audit evidence has changed: 'large.md'",
+                      self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
 
     def test_subdirectory_audit_requires_sibling_review_and_reports_dispositions(self):
         self.write(".git/HEAD", "0" * 40)
         self.write("apps/web/AGENTS.md", "Read the web build errors before changing routing.\n")
+        self.write("packages/worker/AGENTS.md", "Run isolated checks before changing the worker.\n")
         self.write("packages/worker/prompts/system.txt", "Use the tenant named in the request context.\n")
         self.write("packages/worker/backlog.md", "# Maintainer notes\nRead the setup guide before deploying.\n")
         self.write("packages/worker/agent.py", "from pathlib import Path\n"
                    "def respond(client, question):\n"
                    "    prompt = (Path(__file__).parent / 'prompts/system.txt').read_text()\n"
                    "    return client.responses.create(model='test', instructions=prompt, input=question)\n")
+        self.write("apps/web/public/llms.txt", "# Instructions for AI agents\nText our business.\n")
+        self.write("apps/web/public/AGENTS.md", "# Instructions for AI agents\nText our business.\n")
+        self.write("apps/web/public/icons/AGENTS.md", "# Instructions for coding agents\nRun the icon optimizer.\n")
+        self.write("apps/web/src/public-agent-page.md", "# Instructions for AI agents\nText our business.\n")
+        self.write("packages/static/AGENTS.md", "Run the static-package tests.\n")
         result = self.run_cli("scan", self.target / "apps/web", "--output", self.output)
         snapshot = json.loads(Path(result["snapshot"]).read_text())
         observed = {(row["path"], row["surface"]) for row in snapshot["review_sources"]}
-        self.assertIn(("apps/web/AGENTS.md", "development"), observed)
-        self.assertIn(("packages/worker/prompts/system.txt", "runtime"), observed)
-        self.assertNotIn(("packages/worker/backlog.md", "development"), observed)
+        self.assertEqual(observed, {("AGENTS.md", "development"), ("apps/web/AGENTS.md", "development"),
+                                    ("apps/web/public/icons/AGENTS.md", "development"),
+                                    ("packages/static/AGENTS.md", "development"),
+                                    ("packages/worker/AGENTS.md", "development")})
+        self.assertIn("apps/web/public/llms.txt", snapshot["sources"]["project"])
 
         review = self.save_review(snapshot, [])
-        sibling = next(row for row in review["source_review"] if row["path"] == "packages/worker/prompts/system.txt")
+        sibling = next(row for row in review["source_review"] if row["path"] == "packages/worker/AGENTS.md")
         review["source_review"].remove(sibling)
         self.write_review(review)
-        self.assertIn("packages/worker/prompts/system.txt", self.run_cli("render", self.output, expect_success=False))
+        self.assertIn("packages/worker/AGENTS.md", self.run_cli("render", self.output, expect_success=False))
 
-        sibling.update(status="partial", basis="Found the prompt binding. The worker's fallback path needs review.")
+        sibling.update(status="partial", basis="Found the right scope. The worker's checks need review.")
         review["source_review"].append(sibling)
         self.write_review(review)
         report = self.run_cli("render", self.output)
@@ -172,7 +205,7 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Partly reviewed: 1", Path(report["report"]).read_text())
         evidence = Path(report["evidence"]).read_text()
         self.assertIn("| packages |", evidence)
-        self.assertIn("Runtime · Partly reviewed. Found the prompt binding.", evidence)
+        self.assertIn("Partly reviewed. Found the right scope.", evidence)
 
     def test_parenthetical_prose_policy_marker_applies_to_its_section(self):
         self.write("AGENTS.md", "# Prose Policy for Agent-Facing Instructions\n\n(Preserve this policy as prose.)\n\n"
@@ -308,9 +341,29 @@ class AuditTest(unittest.TestCase):
     def test_refuses_a_changed_snapshot(self):
         snapshot = self.prepare()
         self.save_review(snapshot, [])
-        snapshot["runtime"]["gaps"].append({"reason": "unverified manual edit"})
+        snapshot["inventory"]["gaps"].append({"reason": "unverified manual edit"})
         (self.output / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
         self.assertIn("snapshot identity", self.run_cli("render", self.output, expect_success=False))
+
+    def test_render_refuses_changed_cited_source(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [])
+        self.write("AGENTS.md", "The coding guidance has changed since the scan.\n")
+        self.assertIn("Audit evidence has changed: 'AGENTS.md'",
+                      self.run_cli("render", self.output, expect_success=False))
+        self.assertFalse((self.output / "report").exists())
+
+    def test_older_broad_audit_requires_a_new_scan(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [])
+        self.run_cli("render", self.output)
+        snapshot.update(schema=1, runtime={"findings": [], "gaps": []})
+        snapshot.pop("scope")
+        (self.output / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertIn("Rescan the target", self.run_cli("render", self.output, expect_success=False))
+        self.assertIn("Rescan the target",
+                      self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
+        self.assertEqual(self.run_cli("locate", self.target, "--search-directory", self.scratch)["status"], "missing")
 
 
 if __name__ == "__main__":

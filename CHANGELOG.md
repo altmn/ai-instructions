@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Focus audits and fixes on internal guidance for agents working on a codebase. Start a fresh audit when upgrading from a release that covered product and public instructions.
+- Distinguish indexed files from assessed instruction sources, highlight tracked coverage gaps, and record verification commands and evidence.
+- Map proposed instruction changes to evaluation cases and require direct evidence for startup-loading claims.
+
 ## 0.3.1
 
 - Remove the 1 MiB per-file and 48 MiB total limits on project scanning. Hash file contents in chunks.

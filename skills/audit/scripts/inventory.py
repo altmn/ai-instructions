@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 
 
@@ -46,9 +47,8 @@ FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 COMMENT_OR_CODE = re.compile(r"<!--.*?-->|(\x60+)[^\x60]*\1")
 CLAUDE_IMPORT = re.compile(r"(?<![\w/@])@((?:\\ |[\w./~+\-])+)")
 AGENT_HEADING = re.compile(
-    r"(?i)^#{1,6}\s+(?:(?:coding|AI|development) agents?\s+(?:rules|instructions|guidance)"
-    r"|agent[- ]facing\s+(?:rules|instructions|guidance)"
-    r"|(?:rules|instructions|guidance) for (?:AI |coding |development )?agents?)(?:\s+#+)?\s*$"
+    r"(?i)^#{1,6}\s+(?:(?:coding|development) agents?\s+(?:rules|instructions|guidance)"
+    r"|(?:rules|instructions|guidance) for (?:coding|development) agents?)(?:\s+#+)?\s*$"
 )
 DOCUMENT_LINK = re.compile(r"(?<![!\\])\[([^\]\n]{1,160})\]\(([^\s()]+)\)")
 INSTRUCTION_LABEL = re.compile(r"\b(?:guidance|instructions?|polic(?:y|ies)|procedures?|rules)\b", re.I)
@@ -419,6 +419,47 @@ def git_root(directory: Path) -> Path | None:
     return None
 
 
+def git_output(root: Path, *arguments: str) -> bytes | None:
+    """Read local Git facts with index refresh and fsmonitor disabled."""
+    command = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
+    redirects = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"}
+    environment = {key: value for key, value in os.environ.items() if key not in redirects}
+    try:
+        if linked((root / ".git").lstat()):
+            return None
+        result = subprocess.run([*command, *arguments], env=environment, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def git_index_coverage(inventory: Inventory) -> dict | None:
+    data = git_output(inventory.root, "ls-files", "--cached", "-z")
+    if data is None:
+        return None
+
+    tracked = {os.fsdecode(path) for path in data.split(b"\0") if path}
+    indexed = tracked.intersection(inventory.files)
+    missing = tracked.difference(indexed)
+    for path in indexed:
+        inventory.files[path]["tracked"] = True
+
+    affected_paths = tracked | {parent.as_posix() for path in tracked for parent in Path(path).parents}
+    covered_gaps = set()
+    for gap in inventory.gaps:
+        if gap["path"] in affected_paths:
+            gap["tracked"] = True
+            covered_gaps.add(gap["path"])
+    if not inventory.limit_reached:
+        for path in sorted(missing):
+            if path not in covered_gaps and all(parent.as_posix() not in covered_gaps for parent in Path(path).parents):
+                inventory.gap(path, "Git tracks this path, but the inventory did not find a working-tree file.", tracked=True)
+
+    return {"files": len(tracked), "hashed": sum(bool(inventory.files[path]["sha256"]) for path in indexed),
+            "utf8_files": len(tracked.intersection(inventory.sources)), "missing": len(missing)}
+
+
 def git_metadata(root: Path, nearest: Path | None) -> dict:
     """Record local HEAD when available without invoking target Git configuration."""
     if nearest != root:
@@ -740,6 +781,12 @@ def collect(
 
     development = []
     for path, text in sorted(inventory.sources.items()):
+        # Files shipped from conventional public asset directories can share native
+        # filenames. Require a coding-specific heading there before assuming a role.
+        if "public" in Path(path).parts[:-1] and not any(
+            AGENT_HEADING.fullmatch(line) for _, line in active_markdown(text)
+        ):
+            continue
         rule = development_rule(path, text, inventory)
         if rule:
             development.append(rule)
@@ -749,6 +796,11 @@ def collect(
                 development.extend(skill_references(inventory, path, text, rule["scope"]))
         elif path.lower().endswith((".md", ".mdc", ".mdx")):
             development.extend(document_sections(path, text, inventory))
+    git = git_metadata(root, nearest)
+    if nearest == root:
+        tracked = git_index_coverage(inventory)
+        if tracked is not None:
+            git["tracked"] = tracked
     inventory.gaps.sort(key=lambda row: (row["path"], row["reason"]))
     development.sort(key=lambda row: (row["source"]["path"], row["source"]["start_line"], row["kind"]))
     return {
@@ -762,6 +814,6 @@ def collect(
             "status": "partial" if any(not row.get("intentional") for row in inventory.gaps) else "screened",
             "basis": "Filesystem snapshot of the project root and its admitted contents.",
             "areas": inventory.areas(),
-            "git": git_metadata(root, nearest),
+            "git": git,
         },
     }, inventory.sources
