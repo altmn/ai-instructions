@@ -20,7 +20,7 @@ MAX_EVIDENCE_ITEMS = 100
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,179}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 ROLES = {"system", "developer", "agent", "tool_description"}
-MARKER = "**PRESERVE AS PROSE**"
+MARKERS = {"**preserve as prose**", "(preserve this policy as prose.)"}
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+\S")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
@@ -91,7 +91,7 @@ def protected_spans(content: str) -> list[list[int]]:
             level = len(heading[1])
             for rank in range(level, 7):
                 spans.extend([start, number - 1] for start in active.pop(rank, []))
-        elif line.lstrip(" ").rstrip(" \t") == MARKER and not line.startswith("    "):
+        elif not line.startswith("    ") and line.lstrip(" ").rstrip(" \t").casefold() in MARKERS:
             active.setdefault(level, []).append(number)
     spans.extend([start, len(lines)] for markers in active.values() for start in markers)
     return sorted(spans)
@@ -101,7 +101,7 @@ def index_sources(inventory: dict, sources: dict[str, str]) -> dict:
     index = {row["path"]: row for row in inventory["files"]}
     return {"project": {
         path: {"sha256": index[path]["sha256"], "lines": len(content.splitlines()),
-               "preserved": protected_spans(content) if PurePosixPath(path).suffix.lower() in {".md", ".mdc", ".mdx", ".markdown"} else []}
+               "preserved": protected_spans(content) if PurePosixPath(path).suffix.lower() in {".md", ".mdc", ".mdx", ".markdown", ".txt"} else []}
         for path, content in sources.items() if path in index and index[path].get("sha256")
     }, "export": {}}
 

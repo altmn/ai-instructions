@@ -1,6 +1,6 @@
 """Read-only inventory and development rule discovery.
 
-Scoped governor probes and fence handling adapt Skill Builder v1.1.3
+Scoped rule discovery and fence handling adapt Skill Builder v1.1.3
 skills/skill-builder/scripts/instruction_audit.py (Alex Allen, MIT).
 """
 from __future__ import annotations
@@ -22,14 +22,10 @@ MAX_FILE_BYTES = 1024 * 1024
 MAX_TOTAL_BYTES = 48 * 1024 * 1024
 MAX_IMPORTS = 512
 MAX_AGENT_SECTIONS = 256
+MAX_SKILL_LINKS = 512
 
-GOVERNORS = (
-    "AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md",
-    ".claude/CLAUDE.md", ".github/copilot-instructions.md", ".cursorrules", ".windsurfrules",
-    ".codex-plugin/plugin.json", ".claude-plugin/plugin.json", "plugin.json",
-)
 MARKETPLACES = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
-RULE_DIRS = (".github/instructions", ".cursor/rules", ".claude/rules", ".windsurf/rules")
+IDE_DIRS = {".github", ".cursor", ".claude", ".windsurf"}
 DEPENDENCIES = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
     ".next", ".nuxt", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
@@ -51,8 +47,11 @@ COMMENT_OR_CODE = re.compile(r"<!--.*?-->|(\x60+)[^\x60]*\1")
 CLAUDE_IMPORT = re.compile(r"(?<![\w/@])@((?:\\ |[\w./~+\-])+)")
 AGENT_HEADING = re.compile(
     r"(?i)^#{1,6}\s+(?:(?:coding|AI|development) agents?\s+(?:rules|instructions|guidance)"
+    r"|agent[- ]facing\s+(?:rules|instructions|guidance)"
     r"|(?:rules|instructions|guidance) for (?:AI |coding |development )?agents?)(?:\s+#+)?\s*$"
 )
+DOCUMENT_LINK = re.compile(r"(?<![!\\])\[([^\]\n]{1,160})\]\(([^\s()]+)\)")
+INSTRUCTION_LABEL = re.compile(r"\b(?:guidance|instructions?|polic(?:y|ies)|procedures?|rules)\b", re.I)
 COMMIT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 FD_WALK = os.scandir in os.supports_fd and os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 
@@ -174,10 +173,12 @@ class Inventory:
         self.gaps: list[dict] = []
         self.probed: set[Path] = set()
         self.seen_dirs: set[Path] = set()
+        self.area_roots: set[str] = set()
         self.bytes_hashed = 0
         self.entries = 0
         self.limit_reached = False
         self.imports = 0
+        self.skill_links = 0
         self.checked_for_nested_git: dict[Path, bool] = {}
         self.descriptors: dict[str, dict] = {}
 
@@ -252,9 +253,12 @@ class Inventory:
         with directory_handle(self.root, relative) as directory, os.scandir(directory) as entries:
             capacity = MAX_ENTRIES - self.entries
             for entry in entries:
-                if len(children) >= capacity:
-                    self.gap(relative, "Directory enumeration reached the inventory entry budget.")
-                    break
+                child = relative / entry.name
+                if child not in self.seen_dirs and child not in self.probed:
+                    if capacity <= 0:
+                        self.gap(relative, "Directory enumeration reached the inventory entry budget.")
+                        break
+                    capacity -= 1
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -263,32 +267,39 @@ class Inventory:
         return sorted(children)
 
     def walk(self, start: Path, *, explicit: bool = False) -> None:
+        if start in self.seen_dirs or not self.charge(start):
+            return
         pending = deque([start])
-        while pending and not self.limit_reached:
+        self.seen_dirs.add(start)
+        while pending:
             relative = pending.popleft()
-            if relative in self.seen_dirs or not self.charge(relative):
-                continue
-            self.seen_dirs.add(relative)
             if reason := excluded(relative, allow_generated=explicit):
                 self.gap(relative, reason, intentional=True)
+                continue
+            if self.in_nested_git(relative):
+                self.gap(relative, "Nested Git checkout excluded. Audit it as a separate target.")
                 continue
             try:
                 children = self.children(relative)
             except FileNotFoundError:
+                self.gap(relative, "Directory disappeared while being inventoried.")
                 continue
             except OSError:
                 self.gap(relative, "Directory could not be inspected within the repository.")
                 continue
-            if relative != Path(".") and any(name == ".git" for name, _ in children):
-                self.gap(relative, "Nested Git checkout excluded. Audit it as a separate target.")
-                continue
             for name, info in children:
                 child = relative / name
                 if info is None:
-                    if self.charge(child):
+                    if child in self.probed or child in self.seen_dirs:
+                        self.gap(child, "The entry could not be inspected again after a previous check.")
+                    elif self.charge(child):
                         self.record(child, None, "unreadable", "The entry disappeared or could not be inspected.")
                 elif stat.S_ISDIR(info.st_mode) and not linked(info):
-                    pending.append(child)
+                    if relative == Path("."):
+                        self.area_roots.add(name)
+                    if child not in self.seen_dirs and child not in self.probed and self.charge(child):
+                        self.seen_dirs.add(child)
+                        pending.append(child)
                 else:
                     self.file(child)
 
@@ -336,6 +347,31 @@ class Inventory:
                 value = None
             self.descriptors[path] = value if isinstance(value, dict) else {}
         return self.descriptors[path]
+
+    def areas(self) -> list[dict]:
+        counts: dict[str, dict] = {}
+
+        def area(path: str) -> dict:
+            first, slash, _ = path.partition("/")
+            name = first if slash or first in self.area_roots else "."
+            return counts.setdefault(name, {
+                "path": name, "files": 0, "utf8_files": 0, "bytes_hashed": 0, "gaps": 0, "intentional_gaps": 0,
+            })
+
+        for path in [".", *self.area_roots]:
+            area(path)
+        for path, record in self.files.items():
+            row = area(path)
+            row["files"] += 1
+            if record["status"] == "hashed":
+                row["bytes_hashed"] += record["bytes"]
+            if path in self.sources:
+                row["utf8_files"] += 1
+        for gap in self.gaps:
+            row = area(gap["path"])
+            row["gaps"] += 1
+            row["intentional_gaps"] += bool(gap.get("intentional"))
+        return [counts[name] for name in sorted(counts)]
 
 
 def git_root(directory: Path) -> Path | None:
@@ -470,6 +506,9 @@ def development_rule(path: str, text: str, inventory: Inventory) -> dict | None:
     relative = Path(path)
     name = relative.name
     parts = relative.parts
+    ide_offset = next((position for position, part in enumerate(parts[:-1]) if part in IDE_DIRS), 0)
+    ide_parts = parts[ide_offset:]
+    ide_workspace = Path(*parts[:ide_offset]).as_posix()
     scope = relative.parent.as_posix()
     kind, status, binding = None, "candidate", None
     reason = "Review how a development agent discovers and uses this source."
@@ -493,18 +532,18 @@ def development_rule(path: str, text: str, inventory: Inventory) -> dict | None:
         reason = "Claude Code discovers project guidance and can load nested guidance when it accesses those paths."
     elif name == "GEMINI.md":
         kind = "gemini_rule"
-    elif path == ".github/copilot-instructions.md":
+    elif ide_parts == (".github", "copilot-instructions.md"):
         kind, status, scope = "copilot_rule", "statically_bound", "."
         reason = "This path identifies repository-wide Copilot guidance when custom instructions are enabled."
-    elif parts[:2] == (".github", "instructions") and name.endswith(".instructions.md"):
+    elif ide_parts[:2] == (".github", "instructions") and name.endswith(".instructions.md"):
         kind = "copilot_scoped_rule"
         fields = frontmatter(text)
         if fields.get("applyTo") and fields["applyTo"][0]:
             scope, start, end = fields["applyTo"]
             status, binding = "statically_bound", locator(path, end, start)
             reason = "Copilot's applyTo field declares a path selector. Loading depends on matching paths and host support."
-    elif parts[:2] in {(".cursor", "rules"), (".claude", "rules"), (".windsurf", "rules")} and name.endswith((".md", ".mdc")):
-        kind = parts[0][1:] + "_rule"
+    elif ide_parts[:2] in {(".cursor", "rules"), (".claude", "rules"), (".windsurf", "rules")} and name.endswith((".md", ".mdc")):
+        kind = ide_parts[0][1:] + "_rule"
         fields = frontmatter(text)
         field = {"cursor_rule": "globs", "claude_rule": "paths"}.get(kind)
         if field and fields.get(field) and fields[field][0]:
@@ -520,7 +559,7 @@ def development_rule(path: str, text: str, inventory: Inventory) -> dict | None:
             reason = "Claude Code discovers this unconditional project rule."
     elif name in {".cursorrules", ".windsurfrules"}:
         kind = "legacy_ide_rule"
-    elif parts[:2] in {(".github", "prompts"), (".claude", "commands"), (".cursor", "commands")} and name.endswith(".md"):
+    elif ide_parts[:2] in {(".github", "prompts"), (".claude", "commands"), (".cursor", "commands")} and name.endswith(".md"):
         kind = "invocable_prompt"
         reason = "Project command or prompt. Invocation and exposure depend on the host and task."
     elif name == "SKILL.md":
@@ -530,9 +569,42 @@ def development_rule(path: str, text: str, inventory: Inventory) -> dict | None:
     if not kind:
         return None
     finding = {"source": inventory.whole_source(path), "kind": kind, "status": status, "scope": scope, "reason": reason}
+    if ide_workspace != "." and kind in {
+        "copilot_rule", "copilot_scoped_rule", "cursor_rule", "claude_rule", "windsurf_rule", "invocable_prompt",
+    } and name not in {"CLAUDE.md", "CLAUDE.local.md"}:
+        finding.update(status="candidate", workspace=ide_workspace,
+                       reason="A component-local IDE convention. Verify that the agent opens this component as a workspace.")
     if binding:
         finding["binding"] = binding
     return finding
+
+
+def skill_references(inventory: Inventory, path: str, text: str, scope: str) -> Iterator[dict]:
+    folder = Path(path).parent
+    for number, line in active_markdown(text):
+        for label, destination in DOCUMENT_LINK.findall(line):
+            leaf = destination.split("#", 1)[0]
+            if not INSTRUCTION_LABEL.search(label) or ":" in leaf or "?" in leaf:
+                continue
+            linked_path = Path(leaf)
+            if linked_path.is_absolute() or ".." in linked_path.parts:
+                continue
+            if linked_path.suffix.lower() not in {".md", ".mdc", ".mdx", ".txt"}:
+                continue
+            registrar = locator(path, number, number)
+            if inventory.skill_links >= MAX_SKILL_LINKS:
+                if inventory.skill_links == MAX_SKILL_LINKS:
+                    inventory.gap(path, "Skill instruction-link discovery reached its limit.", source=registrar)
+                    inventory.skill_links += 1
+                return
+            inventory.skill_links += 1
+            source = (folder / linked_path).as_posix()
+            if not inventory.sources.get(source, "").strip():
+                inventory.gap(path, "A skill links to instructions without readable text in the inventory.", source=registrar)
+                continue
+            yield {"source": inventory.whole_source(source), "kind": "skill_reference", "status": "candidate",
+                   "scope": scope, "binding": registrar,
+                   "reason": "The skill links to this document as guidance. Verify which sections instruct agents and when they load."}
 
 
 def document_sections(path: str, text: str, inventory: Inventory) -> Iterator[dict]:
@@ -607,7 +679,7 @@ def collect(
     extra_paths: Sequence[Path] = (),
     repository_root: Path | None = None,
 ) -> tuple[dict, dict[str, str]]:
-    """Inventory the selected tree, its governing paths and explicit repo-local sources."""
+    """Inventory the whole project containing the selected directory."""
     selected = existing_directory(Path(target))
     nearest = git_root(selected)
     if repository_root is not None:
@@ -618,22 +690,15 @@ def collect(
         root = nearest or selected
     if not selected.is_relative_to(root):
         raise ValueError("The repository root must contain the audit target.")
-    scope = selected.relative_to(root)
-    if excluded(scope, allow_generated=True):
+    if nearest is not None and root != nearest:
+        raise ValueError("The supplied root must match the containing Git checkout.")
+    if excluded(selected.relative_to(root), allow_generated=True):
         raise ValueError("The audit target is inside an excluded directory.")
 
     inventory = Inventory(root)
     for extra in extra_paths:
         inventory.extra(relative_path(Path(extra), root))
-    if scope != Path("."):
-        for directory in (scope, *scope.parents):
-            for name in GOVERNORS:
-                inventory.file(directory / name)
-        for market in MARKETPLACES:
-            inventory.file(Path(market))
-        for directory in RULE_DIRS:
-            inventory.walk(Path(directory))
-    inventory.walk(scope, explicit=scope.name in GENERATED)
+    inventory.walk(Path("."))
 
     development = []
     for path, text in sorted(inventory.sources.items()):
@@ -642,6 +707,8 @@ def collect(
             development.append(rule)
             if rule["kind"] == "claude_rule" and Path(path).name in {"CLAUDE.md", "CLAUDE.local.md"}:
                 development.extend(claude_imports(inventory, path, rule["scope"], ()))
+            if rule["kind"] == "skill_entry":
+                development.extend(skill_references(inventory, path, text, rule["scope"]))
         elif path.lower().endswith((".md", ".mdc", ".mdx")):
             development.extend(document_sections(path, text, inventory))
     inventory.gaps.sort(key=lambda row: (row["path"], row["reason"]))
@@ -652,12 +719,13 @@ def collect(
         "development": development,
         "gaps": inventory.gaps,
         "coverage": {
-            "scope": scope.as_posix(), "entries_screened": inventory.entries, "bytes_hashed": inventory.bytes_hashed,
+            "scope": ".", "entries_screened": inventory.entries, "bytes_hashed": inventory.bytes_hashed,
             "utf8_files": len(inventory.sources), "limits": {
                 "entries": MAX_ENTRIES, "file_bytes": MAX_FILE_BYTES, "total_bytes": MAX_TOTAL_BYTES,
             },
             "status": "partial" if any(not row.get("intentional") for row in inventory.gaps) else "screened",
-            "basis": "Filesystem snapshot in the selected scope and admitted repository paths.",
+            "basis": "Filesystem snapshot of the project root and its admitted contents.",
+            "areas": inventory.areas(),
             "git": git_metadata(root, nearest),
         },
     }, inventory.sources

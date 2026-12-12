@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-instructions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Audit the instructions that development agents and AI applications receive.",
   "author": {
     "name": "Alex Allen",
@@ -39,7 +39,7 @@
       },
       "publication": {
         "countries": [],
-        "release_notes": "Adds a read-only audit for development and runtime AI instructions with an evidence-backed report and evaluation plan."
+        "release_notes": "Audits the entire project from its root, accounts for discovered instruction sources, and strengthens blinded evaluation plans."
       }
     }
   }
