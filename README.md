@@ -13,9 +13,11 @@ codex plugin add ai-instructions@ai-instructions-dev
 
 Open the project in Codex and invoke `$ai-instructions:audit`. Try this request in the project.
 
-> $ai-instructions:audit Review this repository's development instructions and the prompts used by the support app. Pay particular attention to handoff instructions and tool permissions.
+> $ai-instructions:audit Review development rules and runtime prompts across this project. Pay particular attention to handoffs and tool permissions in the support app.
 
-The skill creates a private audit workspace with a concise report, source citations, coverage gaps, recommendations, and an unrun evaluation plan. The maintainers retain control of any edits and can request a comparison using the project's test harness. The helper requires Python 3.10 or later.
+The audit covers the entire project, including sibling apps, shared packages, and nested rules. Starting in a Git subdirectory resolves to the checkout root. For a project without Git, start at the project root or supply `--repository-root`.
+
+The skill creates a private audit workspace with a concise report, project-area inventory, review status for discovered instruction sources, coverage gaps, recommendations, and an unrun evaluation plan. The maintainers retain control of any edits and can request a comparison using the project's test harness. The helper requires Python 3.10 or later.
 
 ## What counts as evidence
 
@@ -24,7 +26,7 @@ The skill creates a private audit workspace with a concise report, source citati
 | Development | Repository and scoped agent rules, IDE configuration, skill entry points, registrations, and the paths they govern |
 | Runtime | Prompt sources and assembly, message roles, tool descriptions, model calls, and supplied request observations |
 
-Automatic discovery finds candidates in source, configuration, and templates. The review distinguishes a source file from code that binds it and evidence that an agent or model received it in a particular run. Framework-specific loaders, hosted registries, and generated variants can leave gaps. Supply extra repository paths, a sanitized request trace, or a prompt export when available. [Evidence format](skills/audit/references/evidence.md)
+Automatic discovery finds candidates in source, configuration, and templates. The review distinguishes a source file from code that binds it and evidence that an agent or model received it in a particular run. Framework-specific loaders, hosted registries, and generated variants can leave gaps. The inventory records skipped areas such as nested independent Git checkouts and generated output directories. Supply extra project source paths, a sanitized request trace, or a prompt export when available. [Evidence format](skills/audit/references/evidence.md)
 
 ## Run the helpers locally
 

@@ -15,12 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from evidence import AuditError, import_evidence, index_sources, load_json, write_json
 from inventory import collect
-from report import render_evaluation, render_evidence, render_report, validate_review
+from report import discover_review_sources, render_evaluation, render_evidence, render_report, validate_review
 from runtime_discovery import discover_runtime
 
 
 SNAPSHOT_LIMIT = 96 * 1024 * 1024
-REVIEW_LIMIT = 8 * 1024 * 1024
+REVIEW_LIMIT = 48 * 1024 * 1024
 
 
 def snapshot_digest(snapshot: dict) -> str:
@@ -66,6 +66,7 @@ def scan(args: argparse.Namespace) -> dict:
     supplied, exports = import_evidence(args.evidence, sources)
     runtime = discover_runtime(contents)
     snapshot = {"schema": 1, "inventory": inventory, "runtime": runtime, "sources": sources, "supplied": supplied}
+    snapshot["review_sources"] = discover_review_sources(snapshot)
     snapshot["snapshot_id"] = snapshot_digest(snapshot)
     root = Path(inventory["root"])
     with output_directory(root, args.output, prefix="ai-instructions-") as output:
@@ -75,10 +76,11 @@ def scan(args: argparse.Namespace) -> dict:
             write_text(output / path, content)
         write_json(output / "snapshot.json", snapshot)
         if (output / "snapshot.json").stat().st_size > SNAPSHOT_LIMIT:
-            raise AuditError("The snapshot is too large to validate. Audit a smaller directory.")
+            raise AuditError("The snapshot exceeds the supported whole-project size and cannot be validated.")
     return {"workspace": str(output), "snapshot": str(output / "snapshot.json"), "snapshot_id": snapshot["snapshot_id"],
             "files": len(inventory["files"]), "development_signals": len(inventory["development"]),
-            "runtime_signals": len(runtime["findings"]), "discovery_gaps": len(inventory["gaps"]) + len(runtime["gaps"]),
+            "runtime_signals": len(runtime["findings"]), "review_sources": len(snapshot["review_sources"]),
+            "discovery_gaps": len(inventory["gaps"]) + len(runtime["gaps"]),
             "supplied_observations": len(supplied["observations"])}
 
 
@@ -112,8 +114,8 @@ def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(required=True)
     scanner = commands.add_parser("scan", help="Create a private snapshot from repository files and optional evidence.")
-    scanner.add_argument("target", type=Path, help="Repository root or selected directory to audit.")
-    scanner.add_argument("--repository-root", type=Path, help="Explicit containing root, useful for projects without Git metadata.")
+    scanner.add_argument("target", type=Path, help="Project directory or a starting directory in a Git project.")
+    scanner.add_argument("--repository-root", type=Path, help="Audit this entire containing root for a project without Git metadata.")
     scanner.add_argument("--extra-path", action="append", type=Path, default=[], help="Additional source path inside the repository.")
     scanner.add_argument("--evidence", action="append", type=Path, default=[], help="A sanitized JSON request trace or prompt export.")
     scanner.add_argument("--output", type=Path, help="New audit directory outside the repository, with an existing parent.")

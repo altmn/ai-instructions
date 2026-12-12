@@ -29,7 +29,7 @@ class InventoryTest(unittest.TestCase):
             file.write_text(content, encoding="utf-8")
         return file
 
-    def test_scoped_rules_use_git_root_and_record_codex_precedence(self):
+    def test_path_inside_checkout_inventories_the_whole_project(self):
         commit = "a" * 40
         self.write(".git/HEAD", "ref: refs/heads/main\n")
         self.write(".git/packed-refs", f"# pack-refs\n{commit} refs/heads/main\n")
@@ -38,6 +38,9 @@ class InventoryTest(unittest.TestCase):
         self.write("apps/AGENTS.override.md", "Use the app check.\n")
         scoped = self.write("apps/support/handler.py", "print('test fixture')\n")
         self.write("apps/other/AGENTS.md", "Other component instructions.\n")
+        self.write("services/worker/AGENTS.md", "Worker instructions.\n")
+        self.write("services/worker/.cursor/rules/tools.mdc",
+                   '---\nglobs: "*.ts"\n---\nUse the worker fixture.\n')
         self.write(".github/instructions/python.instructions.md",
                    '---\napplyTo: "apps/support/*.py"\n---\nUse typed inputs.\n')
         self.write(".cursor/rules/checks.mdc", "---\nalwaysApply: true\n---\nRead CI configuration.\n")
@@ -45,7 +48,8 @@ class InventoryTest(unittest.TestCase):
         result, sources = inventory.collect(scoped.parent)
         rules = {row["source"]["path"]: row for row in result["development"]}
         self.assertEqual(result["root"], str(self.root.resolve()))
-        self.assertEqual(result["coverage"]["scope"], "apps/support")
+        self.assertEqual(result["target"], str(scoped.parent.resolve()))
+        self.assertEqual(result["coverage"]["scope"], ".")
         self.assertEqual(result["coverage"]["git"]["commit"], commit)
         self.assertEqual(rules["apps/AGENTS.md"]["status"], "candidate")
         self.assertEqual(rules["apps/AGENTS.md"]["binding"]["path"], "apps/AGENTS.override.md")
@@ -53,20 +57,33 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(rules[".github/instructions/python.instructions.md"]["scope"], "apps/support/*.py")
         self.assertEqual(rules[".github/instructions/python.instructions.md"]["binding"]["start_line"], 2)
         self.assertEqual(rules[".cursor/rules/checks.mdc"]["status"], "statically_bound")
-        self.assertNotIn("apps/other/AGENTS.md", sources)
+        self.assertIn("apps/other/AGENTS.md", sources)
+        self.assertIn("services/worker/AGENTS.md", rules)
+        component_rule = rules["services/worker/.cursor/rules/tools.mdc"]
+        self.assertEqual(component_rule["status"], "candidate")
+        self.assertEqual(component_rule["workspace"], "services/worker")
+        self.assertEqual(component_rule["scope"], "*.ts")
+        areas = {area["path"]: area for area in result["coverage"]["areas"]}
+        self.assertEqual(areas["."]["utf8_files"], 1)
+        self.assertEqual(areas["apps"]["files"], 4)
+        self.assertEqual(areas["services"]["utf8_files"], 2)
+        with self.assertRaisesRegex(ValueError, "match the containing Git checkout"):
+            inventory.collect(scoped.parent, repository_root=self.root / "apps")
 
     def test_mixed_documents_keep_only_evidenced_section_as_candidate(self):
         self.write("README.md", "# Human setup\nInstall the app.\n## Instructions for AI agents\n"
                    "Use structured output.\n### Further guidance\nEscalate uncertain writes.\n"
                    "## Manual testing\nCompare colors.\n")
+        self.write("docs/design.md", "# Design decisions\nFor readers.\n## Agent-Facing instructions\nReview the rationale.\n")
 
         result, _ = inventory.collect(self.root)
-        self.assertEqual(len(result["development"]), 1)
-        finding = result["development"][0]
+        findings = {row["source"]["path"]: row for row in result["development"]}
+        finding = findings["README.md"]
         self.assertEqual(finding["status"], "candidate")
         self.assertEqual(finding["source"], {"path": "README.md", "start_line": 3, "end_line": 6})
+        self.assertEqual(findings["docs/design.md"]["source"], {"path": "docs/design.md", "start_line": 3, "end_line": 4})
 
-    def test_scope_can_import_from_repo_but_not_read_external_or_example_imports(self):
+    def test_explicit_project_root_includes_siblings_without_treating_examples_as_imports(self):
         self.write("CLAUDE.md", """# Notes
 See @docs/Policy\\ Guide.md.
 See \u0060@docs/inline.md\u0060 in this example.
@@ -86,8 +103,8 @@ See \u0060@docs/inline.md\u0060 in this example.
         imported = {row["source"]["path"]: row for row in result["development"] if row["kind"] == "claude_import"}
         self.assertEqual(set(imported), {"docs/Policy Guide.md", "docs/more.md"})
         self.assertEqual(imported["docs/Policy Guide.md"]["binding"]["start_line"], 2)
-        self.assertNotIn("docs/inline.md", sources)
-        self.assertNotIn("docs/fenced.md", sources)
+        self.assertIn("docs/inline.md", sources)
+        self.assertIn("docs/fenced.md", sources)
         self.assertTrue(any("leaves the repository" in row["reason"] for row in result["gaps"]))
 
     def test_optional_paths_respect_sensitive_and_nested_checkout_boundaries(self):
@@ -106,6 +123,35 @@ See \u0060@docs/inline.md\u0060 in this example.
         self.assertTrue(any("nested Git checkout" in row["reason"] for row in result["gaps"]))
         with self.assertRaisesRegex(ValueError, "inside the repository"):
             inventory.collect(self.root, extra_paths=[Path("../external.txt")])
+
+    def test_area_gaps_show_generated_and_budget_limited_subtrees(self):
+        self.write("app/AGENTS.md", "App instructions.\n")
+        self.write("build/template.md", "Generated instructions.\n")
+        self.write("services/AGENTS.md", "Service instructions.\n")
+
+        result, sources = inventory.collect(self.root)
+        areas = {area["path"]: area for area in result["coverage"]["areas"]}
+        self.assertEqual(areas["build"]["intentional_gaps"], 1)
+        self.assertNotIn("build/template.md", sources)
+        _, explicit = inventory.collect(self.root, extra_paths=[Path("build")])
+        self.assertIn("build/template.md", explicit)
+
+        with patch.object(inventory, "MAX_ENTRIES", 4):
+            result, _ = inventory.collect(self.root)
+        self.assertEqual(result["coverage"]["status"], "partial")
+        self.assertEqual(result["coverage"]["entries_screened"], 4)
+        areas = {area["path"]: area for area in result["coverage"]["areas"]}
+        self.assertEqual(areas["app"]["gaps"], 1)
+        self.assertEqual(areas["services"]["gaps"], 1)
+
+    def test_nested_checkout_is_identified_even_when_enumeration_budget_is_limited(self):
+        self.write("vendor/a.md", "Separate project instructions.\n")
+        self.write("vendor/.git", "gitdir: /outside\n")
+        with patch.object(inventory, "MAX_ENTRIES", 3):
+            result, sources = inventory.collect(self.root)
+        self.assertEqual(sources, {})
+        self.assertEqual(result["gaps"][0]["path"], "vendor")
+        self.assertIn("Nested Git checkout", result["gaps"][0]["reason"])
 
     def test_symbolic_links_are_excluded_during_walk_and_explicit_reads(self):
         external = self.parent / "external"
@@ -156,7 +202,24 @@ See \u0060@docs/inline.md\u0060 in this example.
         self.assertEqual(entry["status"], "statically_bound")
         self.assertEqual(entry["binding"]["path"], ".agents/plugins/marketplace.json")
         scoped, _ = inventory.collect(plugin_skill.parent, repository_root=self.root)
-        self.assertEqual(scoped["development"][0]["binding"]["path"], "plugin.json")
+        scoped_skills = {row["source"]["path"]: row for row in scoped["development"]}
+        self.assertEqual(scoped_skills["skills/review/SKILL.md"]["binding"]["path"], "plugin.json")
+
+    def test_skill_finds_instruction_labeled_local_references_as_candidates(self):
+        self.write("skills/audit/SKILL.md", "Follow the [review instructions](references/review.md).\n"
+                   "Compare the [examples](references/examples.md).\n"
+                   "~~~md\n[Rules](references/examples.md)\n~~~\n"
+                   "Read the [policy](https://example.org/rules.md) and [missing rules](references/missing.md).\n")
+        self.write("skills/audit/references/review.md", "Review findings.\n")
+        self.write("skills/audit/references/examples.md", "An illustrative example.\n")
+        result, _ = inventory.collect(self.root)
+        references = [row for row in result["development"] if row["kind"] == "skill_reference"]
+        self.assertEqual(len(references), 1)
+        self.assertEqual(references[0]["source"]["path"], "skills/audit/references/review.md")
+        self.assertEqual(references[0]["status"], "candidate")
+        self.assertEqual(references[0]["binding"]["start_line"], 1)
+        self.assertEqual(len(result["gaps"]), 1)
+        self.assertEqual(result["gaps"][0]["source"]["start_line"], 6)
 
 
 if __name__ == "__main__":
