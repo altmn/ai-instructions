@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -20,9 +21,10 @@ class AuditTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.scratch = Path(scratch.name)
+        self.scratch = Path(scratch.name).resolve()
         self.target = self.scratch / "support"
         self.target.mkdir()
+        self.agent_directory = self.scratch / "agent"
         self.output = self.scratch / "audit-output"
         self.write("AGENTS.md", "# Rules\nRun the handoff checks before changing the support tools.\n\n"
                    "## Owner process\n**PRESERVE AS PROSE**\nAsk the owning team about ambiguous consent.\n"
@@ -41,7 +43,8 @@ class AuditTest(unittest.TestCase):
 
     def run_cli(self, *args, expect_success=True):
         result = subprocess.run([sys.executable, "-I", "-B", str(HELPER), *map(str, args)],
-                                cwd=self.scratch, capture_output=True, text=True, check=False, timeout=15)
+                                cwd=self.scratch, env={**os.environ, "CODEX_HOME": str(self.agent_directory)},
+                                capture_output=True, text=True, check=False, timeout=15)
         if expect_success:
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -73,6 +76,11 @@ class AuditTest(unittest.TestCase):
 
     def write_review(self, review):
         (self.output / "review.json").write_text(json.dumps(review), encoding="utf-8")
+
+    def git(self, *args):
+        result = subprocess.run(["git", "-C", str(self.target), *args], check=True,
+                                capture_output=True, text=True, timeout=15)
+        return result.stdout
 
     def test_read_only_report_for_both_surfaces_with_supplied_evidence(self):
         before = {path.name: path.read_bytes() for path in self.target.iterdir()}
@@ -159,6 +167,108 @@ class AuditTest(unittest.TestCase):
         self.save_review(snapshot, [finding])
         report = self.run_cli("render", self.output)
         self.assertIn("Protected by an explicit marker", Path(report["report"]).read_text())
+
+    def test_locate_requires_a_completed_audit_with_current_cited_evidence(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [
+            {"surface": "development", "assessment": "enforceable",
+             "instruction": citation("AGENTS.md", 2), "evidence": [citation("app.py", 3)],
+             "claim": "Run handoff checks before changing tools.",
+             "basis": "The contributing rule applies to changes in app.py.",
+             "recommendation": "Run the handoff checks in CI.", "verification": "Introduce a failing handoff check."}
+        ])
+        search = ("--search-directory", self.scratch)
+        self.assertEqual(self.run_cli("locate", self.target, *search)["status"], "missing")
+        rendered = self.run_cli("render", self.output)
+        located = self.run_cli("locate", self.target, *search)
+        self.assertEqual(located["status"], "found")
+        self.assertEqual(located["report"], rendered["report"])
+        self.assertEqual(located["review"], str(self.output / "report/review.json"))
+        self.assertEqual(
+            self.run_cli("locate", self.target, "--audit", rendered["report"]), located
+        )
+        other = self.scratch / "other"
+        other.mkdir()
+        self.assertIn("does not cover this project root",
+                      self.run_cli("locate", other, "--audit", self.output, expect_success=False))
+
+        with (self.target / "app.py").open("a", encoding="utf-8") as app:
+            app.write("# changed since the review\n")
+        self.assertIn("Audit evidence has changed: 'app.py'",
+                      self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
+        self.assertEqual(self.run_cli("locate", self.target, *search)["status"], "missing")
+
+    def test_locate_distinguishes_duplicate_workspaces_from_conflicting_reviews(self):
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        self.run_cli("render", self.output)
+        duplicate = self.scratch / "duplicate"
+        duplicate.mkdir()
+        (duplicate / "snapshot.json").write_bytes((self.output / "snapshot.json").read_bytes())
+        (duplicate / "review.json").write_text(json.dumps(review), encoding="utf-8")
+        self.run_cli("render", duplicate)
+        result = self.run_cli("locate", self.target, "--search-directory", self.scratch)
+        self.assertEqual(result["status"], "found")
+
+        review["coverage_notes"] = ["Reviewed using a different interpretation of the scope."]
+        (duplicate / "report/review.json").write_text(json.dumps(review), encoding="utf-8")
+        result = self.run_cli("locate", self.target, "--search-directory", self.scratch)
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertCountEqual(result["workspaces"], [str(self.output), str(duplicate)])
+
+    def test_fix_distribution_copies_the_protected_policy_verbatim(self):
+        repository = HELPER.parents[3]
+        section = b"# Prose Policy for Agent-Facing Instructions\n"
+        tail = (repository / "AGENTS.md").read_bytes().split(section, 1)[1]
+        root_policy = tail.split(b"\n# ", 1)[0].rstrip(b"\n")
+        fix_policy = repository / "skills/fix/references/prose-policy.md"
+        self.assertEqual(fix_policy.read_bytes(), section + root_policy + b"\n")
+
+    def test_reports_prefer_ignored_local_and_remain_discoverable(self):
+        self.git("init", "--quiet")
+        self.write(".gitignore", ".local/\n")
+        self.assertEqual(self.run_cli("locate", self.target)["status"], "missing")
+        before = self.git("status", "--porcelain", "--untracked-files=all")
+        first = self.run_cli("scan", self.target)
+        self.output = Path(first["workspace"])
+        local = self.target / ".local/ai-instructions"
+        self.assertEqual(self.output.parent, local / "audits")
+        self.save_review(json.loads(Path(first["snapshot"]).read_text(encoding="utf-8")), [])
+        self.run_cli("render", self.output)
+        self.assertEqual(self.run_cli("locate", self.target)["workspace"], str(self.output))
+        fix = self.run_cli("workspace", self.target)
+        self.assertEqual(Path(fix["workspace"]).parent, local / "fixes")
+        evidence = self.run_cli("workspace", self.target, "--external")
+        self.assertEqual(Path(evidence["workspace"]).parent, self.agent_directory / "ai-instructions/evidence")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), before)
+        second = self.run_cli("scan", self.target)
+        subsequent = json.loads(Path(second["snapshot"]).read_text(encoding="utf-8"))
+        self.assertFalse(any(row["path"].startswith(".local/ai-instructions/")
+                             for row in subsequent["inventory"]["files"]))
+
+    def test_reports_fall_back_when_local_would_be_tracked(self):
+        self.git("init", "--quiet")
+        self.write(".gitignore", "# .local is not ignored\n")
+        audit = self.run_cli("scan", self.target)
+        self.assertEqual(Path(audit["workspace"]).parent, self.agent_directory / "ai-instructions/audits")
+        self.assertFalse((self.target / ".local").exists())
+
+        self.write(".gitignore", ".local/\n")
+        self.write(".local/ai-instructions/keep.txt", "Already in the index.\n")
+        self.git("add", "-f", ".local/ai-instructions/keep.txt")
+        fix = self.run_cli("workspace", self.target)
+        self.assertEqual(Path(fix["workspace"]).parent, self.agent_directory / "ai-instructions/fixes")
+
+    def test_tracked_report_location_requires_explicit_opt_in(self):
+        self.git("init", "--quiet")
+        self.output = self.target / "chosen-report"
+        self.assertIn("outside the audited repository",
+                      self.run_cli("scan", self.target, "--output", self.output, expect_success=False))
+        scan = self.run_cli("scan", self.target, "--output", self.output, "--allow-tracked-output")
+        self.save_review(json.loads(Path(scan["snapshot"]).read_text(encoding="utf-8")), [])
+        self.assertIn("outside the audited repository", self.run_cli("render", self.output, expect_success=False))
+        self.run_cli("render", self.output, "--allow-tracked-output")
+        self.assertEqual(self.run_cli("locate", self.target, "--audit", self.output)["status"], "found")
 
     def test_rejects_inside_output_and_nonpreserving_claim(self):
         inside = self.target / "inside"

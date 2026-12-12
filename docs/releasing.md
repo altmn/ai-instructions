@@ -10,7 +10,7 @@ Enable private vulnerability reporting, merge through pull requests with signed 
 
 ## Build and verify
 
-Run the audit tests before releasing from the signed revision.
+Run the local tests before releasing from the signed revision.
 
 ```sh
 python3 -I -B -S -m unittest discover -s tests -v
@@ -24,11 +24,11 @@ The builder reads Git blobs from `HEAD`. For a pre-commit review, add `--staged`
 | --- | --- |
 | `ai-instructions-<version>.zip` | Standalone `audit/` skill and notices |
 | `ai-instructions-<version>-source.zip` | Reviewed repository source and disclosures |
-| `ai-instructions-<version>-plugin.zip` | Portable plugin, marketplace and `skills/audit/` |
+| `ai-instructions-<version>-plugin.zip` | Portable plugin, marketplace, `skills/audit/`, and `skills/fix/` |
 | `SHA256SUMS` | SHA-256 hashes for the archives and receipts |
 | `build-receipt.json` | Snapshot and archive identities |
 | `package-inspection.json` | Archive inspection results |
 
-Smoke-test the plugin from the extracted archive in a disposable Codex environment. Register its directory as a local marketplace, then install `ai-instructions@ai-instructions-dev` and check that `ai-instructions:audit` is discoverable.
+Smoke-test the plugin from the extracted archive in a disposable Codex environment. Register its directory as a local marketplace, install `ai-instructions@ai-instructions-dev`, and check that `ai-instructions:audit` and `ai-instructions:fix` are discoverable.
 
 After both GitHub checks pass, create a signed `v<version>` tag from the reviewed commit and attach all six assets to the GitHub release. Download the public assets into a new directory and compare them against `SHA256SUMS` and the local build. Use `sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`.

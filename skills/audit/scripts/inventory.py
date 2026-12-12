@@ -54,6 +54,7 @@ DOCUMENT_LINK = re.compile(r"(?<![!\\])\[([^\]\n]{1,160})\]\(([^\s()]+)\)")
 INSTRUCTION_LABEL = re.compile(r"\b(?:guidance|instructions?|polic(?:y|ies)|procedures?|rules)\b", re.I)
 COMMIT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 FD_WALK = os.scandir in os.supports_fd and os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+PROJECT_REPORTS = Path(".local/ai-instructions")
 
 
 def linked(info: os.stat_result) -> bool:
@@ -150,6 +151,8 @@ def read_member(root: Path, relative: Path, limit: int) -> bytes:
 
 
 def excluded(path: Path, *, allow_generated: bool) -> str | None:
+    if not path.is_absolute() and path.is_relative_to(PROJECT_REPORTS):
+        return "Local instruction audit and fix artifacts excluded."
     for name in path.parts:
         lower = name.lower()
         if lower in PRIVATE_NAMES or lower.startswith(".env.") or Path(lower).suffix in PRIVATE_SUFFIXES:
@@ -673,13 +676,7 @@ def claude_imports(inventory: Inventory, path: str, scope: str, ancestors: tuple
             yield from claude_imports(inventory, imported, scope, (*ancestors, path))
 
 
-def collect(
-    target: Path,
-    *,
-    extra_paths: Sequence[Path] = (),
-    repository_root: Path | None = None,
-) -> tuple[dict, dict[str, str]]:
-    """Inventory the whole project containing the selected directory."""
+def project_directory(target: Path, repository_root: Path | None) -> tuple[Path, Path, Path | None]:
     selected = existing_directory(Path(target))
     nearest = git_root(selected)
     if repository_root is not None:
@@ -694,7 +691,17 @@ def collect(
         raise ValueError("The supplied root must match the containing Git checkout.")
     if excluded(selected.relative_to(root), allow_generated=True):
         raise ValueError("The audit target is inside an excluded directory.")
+    return selected, root, nearest
 
+
+def collect(
+    target: Path,
+    *,
+    extra_paths: Sequence[Path] = (),
+    repository_root: Path | None = None,
+) -> tuple[dict, dict[str, str]]:
+    """Inventory the whole project containing the selected directory."""
+    selected, root, nearest = project_directory(target, repository_root)
     inventory = Inventory(root)
     for extra in extra_paths:
         inventory.extra(relative_path(Path(extra), root))

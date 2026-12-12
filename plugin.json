@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-instructions",
-  "version": "0.2.0",
-  "description": "Audit the instructions that development agents and AI applications receive.",
+  "version": "0.3.0",
+  "description": "Audit the instructions that development agents and AI applications receive and address the findings.",
   "author": {
     "name": "Alex Allen",
     "url": "https://github.com/altmn"
@@ -16,30 +16,32 @@
       "requires_local_executor": true,
       "interface": {
         "displayName": "AI Instructions",
-        "shortDescription": "Audit AI instructions",
-        "longDescription": "Audit repository rules, skills, runtime prompts, and model policies. Trace instructions to where they apply, surface evidence gaps, and produce a read-only report and evaluation plan. The audit requires a desktop environment with access to the target project and Python 3.10 or newer.",
+        "shortDescription": "Audit and improve AI instructions",
+        "longDescription": "Audit repository rules, skills, runtime prompts, and model policies without editing the project. Apply verified fixes, move enforceable rules into code or tests, and use blinded evaluation to decide which guidance to keep. The skills require a desktop environment with access to the target project and Python 3.10 or newer.",
         "developerName": "Alex Allen",
         "category": "Developer Tools",
-        "capabilities": ["Instruction audits", "Evaluation planning"],
+        "capabilities": ["Instruction audits", "Verified fixes", "Blinded evaluation"],
         "websiteURL": "https://github.com/altmn/ai-instructions",
         "supportURL": "https://github.com/altmn/ai-instructions/issues",
         "privacyPolicyURL": "https://github.com/altmn/ai-instructions/blob/master/PRIVACY.md",
         "termsOfServiceURL": "https://github.com/altmn/ai-instructions/blob/master/TERMS.md",
         "defaultPrompt": [
           "Audit the development and runtime instructions in this repository.",
-          "Trace the instruction sources used by this app and identify evidence gaps."
+          "Trace the instruction sources used by this app and identify evidence gaps.",
+          "Address the audit findings and verify the checks that replace prose."
         ]
       },
       "review": {
         "prompts": [
-          "Audit the development and runtime instructions in this repository."
+          "Audit the development and runtime instructions in this repository.",
+          "Use $ai-instructions:fix to address the audit findings and verify the checks that replace prose."
         ],
         "commerce": false,
-        "commerce_description": "The audit helpers are free to run locally. Any host subscription or separately requested evaluation service has its own terms."
+        "commerce_description": "The local helpers are free to run. Your AI host and any evaluation provider have their own terms."
       },
       "publication": {
         "countries": [],
-        "release_notes": "Audits the entire project from its root, accounts for discovered instruction sources, and strengthens blinded evaluation plans."
+        "release_notes": "Adds the fix skill to reuse audit findings, verify replacement enforcement, and run blinded evaluations. The standalone ZIP continues to provide audit."
       }
     }
   }

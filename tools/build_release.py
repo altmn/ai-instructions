@@ -19,11 +19,13 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "ai-instructions"
-SKILL = "audit"
-RUNTIME_PREFIX = f"skills/{SKILL}/"
+STANDALONE_SKILL = "audit"
+SKILL_NAMES = (STANDALONE_SKILL, "fix")
+RUNTIME_PREFIXES = tuple(f"skills/{name}/" for name in SKILL_NAMES)
+SKILL_ENTRIES = {prefix + "SKILL.md" for prefix in RUNTIME_PREFIXES}
 MARKETPLACE = ".agents/plugins/marketplace.json"
 NOTICES = {"LICENSE.md", "ATTRIBUTION.md"}
-REQUIRED = {"README.md", "VERSION", "plugin.json", MARKETPLACE, *NOTICES, RUNTIME_PREFIX + "SKILL.md"}
+REQUIRED = {"README.md", "VERSION", "plugin.json", MARKETPLACE, *NOTICES, *SKILL_ENTRIES}
 ROOT_FILES = REQUIRED | {
     ".gitignore", "AGENTS.md", "CHANGELOG.md", "SECURITY.md", "PRIVACY.md",
     "TERMS.md", "CONTRIBUTING.md",
@@ -59,7 +61,7 @@ def public_path(path: str) -> None:
             or parts[-1] in PRIVATE_FILES or parts[-1].startswith(".env.")
             or parts[-1].endswith((".p12", ".pfx", ".key", ".pem", ".pyc", ".pyo"))):
         raise ValueError(f"Private or generated file in the release snapshot: {path}")
-    if path not in ROOT_FILES and parts[0] not in PUBLIC_DIRS and not path.startswith(RUNTIME_PREFIX):
+    if path not in ROOT_FILES and parts[0] not in PUBLIC_DIRS and not path.startswith(RUNTIME_PREFIXES):
         raise ValueError(f"Path requires explicit release review: {path}")
 
 
@@ -138,20 +140,24 @@ def contract(files: dict[str, bytes]) -> tuple[str, dict[str, bytes], dict[str, 
     if (len(entries) != 1 or entries[0].get("name") != PACKAGE
             or entries[0].get("source") != {"source": "local", "path": "./"}):
         raise ValueError("The marketplace must point to this plugin root")
-    runtime = {name.removeprefix(RUNTIME_PREFIX): data for name, data in files.items()
-               if name.startswith(RUNTIME_PREFIX)}
-    entry = runtime["SKILL.md"].decode("utf-8").replace("\r\n", "\n")
-    header = entry[4:].partition("\n---\n")[0]
-    if (not entry.startswith("---\n") or not re.search(r"^name:\s*audit\s*$", header, re.M)
-            or not re.search(r"^description:\s*\S", header, re.M)
-            or "\n---\n" not in entry[4:] or any(name.endswith("/SKILL.md") for name in runtime)):
-        raise ValueError("The package must contain a single skill named audit with a description")
-    if not runtime.keys().isdisjoint(NOTICES):
+    plugin = {name: data for name, data in files.items() if name.startswith(RUNTIME_PREFIXES)}
+    for skill in SKILL_NAMES:
+        entry = plugin[f"skills/{skill}/SKILL.md"].decode("utf-8").replace("\r\n", "\n")
+        header, closing, _ = entry[4:].partition("\n---\n")
+        if (not entry.startswith("---\n") or not closing
+                or not re.search(rf"^name:[ \t]*{skill}[ \t]*$", header, re.M)
+                or not re.search(r"^description:[ \t]*\S", header, re.M)):
+            raise ValueError(f"The package must contain a skill named {skill} with a description")
+    if any(name not in SKILL_ENTRIES for name in plugin if name.lower().endswith("/skill.md")):
+        raise ValueError("The package cannot contain nested skill entry points")
+    standalone_prefix = f"skills/{STANDALONE_SKILL}/"
+    standalone = {name.removeprefix(standalone_prefix): data for name, data in plugin.items()
+                  if name.startswith(standalone_prefix)}
+    if not standalone.keys().isdisjoint(NOTICES):
         raise ValueError("Standalone license and attribution come from the root notices")
     notices = {name: files[name] for name in NOTICES}
-    plugin = {name: data for name, data in files.items() if name.startswith(RUNTIME_PREFIX)}
     plugin.update({name: files[name] for name in {"plugin.json", MARKETPLACE, *NOTICES}})
-    return version, {**runtime, **notices}, plugin
+    return version, {**standalone, **notices}, plugin
 
 
 def write_archive(
@@ -195,7 +201,7 @@ def build(root: Path, output: Path, *, staged: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix=f".{PACKAGE}-release-", dir=parent) as scratch:
         staging = Path(scratch)
         archives = [
-            write_archive(staging / f"{release}.zip", SKILL, standalone,
+            write_archive(staging / f"{release}.zip", STANDALONE_SKILL, standalone,
                           kind="installable-skill", version=version),
             write_archive(staging / f"{release}-source.zip", release, files,
                           kind="source-project", version=version),
