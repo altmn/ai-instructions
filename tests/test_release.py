@@ -25,6 +25,8 @@ class ReleaseTests(unittest.TestCase):
         self.write("README.md", b"# example\n")
         self.write("skills/audit/SKILL.md", b"---\nname: audit\ndescription: Example audit.\n---\n")
         self.write("skills/audit/scripts/example.py", b'print("hello")\n')
+        self.write("skills/fix/SKILL.md", b"---\nname: fix\ndescription: Example fix.\n---\n")
+        self.write("skills/fix/references/evaluation.md", b"# Blinded evaluation\n")
         for path in ("ATTRIBUTION.md", "LICENSE.md", "VERSION", "plugin.json", BUILDER.MARKETPLACE):
             self.write(path, (ROOT / path).read_bytes())
         self.git("add", "--all")
@@ -59,13 +61,24 @@ class ReleaseTests(unittest.TestCase):
             with zipfile.ZipFile(output / row["filename"]) as archive:
                 prefix = row["archive_root"]
                 payload = json.loads(archive.read(f"{prefix}/PACKAGE-MANIFEST.json"))
-                names = {item["path"] for item in payload["files"]}
+                hashes = {item["path"]: item["sha256"] for item in payload["files"]}
+                names = hashes.keys()
                 self.assertEqual(len(names), row["payload_file_count"])
                 self.assertEqual(payload["payload_sha256"], row["payload_sha256"])
                 self.assertNotIn("notes.md", {Path(item).name for item in names})
                 path = "skills/audit/scripts/example.py"
                 if row["kind"] == "installable-skill":
+                    self.assertEqual(prefix, "audit")
+                    self.assertIn("SKILL.md", names)
+                    self.assertNotIn("skills/fix/SKILL.md", names)
+                    self.assertNotIn("references/evaluation.md", names)
                     path = "scripts/example.py"
+                else:
+                    for skill_file in ("skills/audit/SKILL.md", "skills/fix/SKILL.md",
+                                       "skills/fix/references/evaluation.md"):
+                        expected = (self.repo / skill_file).read_bytes()
+                        self.assertEqual(archive.read(f"{prefix}/{skill_file}"), expected)
+                        self.assertEqual(hashes[skill_file], BUILDER.digest(expected))
                 self.assertEqual(archive.read(f"{prefix}/{path}"), b'print("hello")\n')
                 if row["kind"] == "openai-plugin":
                     self.assertIn(BUILDER.MARKETPLACE, names)
@@ -95,6 +108,16 @@ class ReleaseTests(unittest.TestCase):
         self.git("add", "VERSION")
         with self.assertRaisesRegex(ValueError, "version"):
             BUILDER.build(self.repo, self.workspace / "release", staged=True)
+
+    def test_fix_entry_point_must_be_present_and_named_fix(self):
+        output = self.workspace / "release"
+        self.write("skills/fix/SKILL.md", b"---\nname: audit\ndescription: Wrong name.\n---\n")
+        self.git("add", "skills/fix/SKILL.md")
+        with self.assertRaisesRegex(ValueError, "skill named fix"):
+            BUILDER.build(self.repo, output, staged=True)
+        self.git("rm", "-f", "skills/fix/SKILL.md")
+        with self.assertRaisesRegex(ValueError, "missing skills/fix/SKILL.md"):
+            BUILDER.build(self.repo, output, staged=True)
 
 
 if __name__ == "__main__":

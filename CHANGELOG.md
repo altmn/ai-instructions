@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Add `ai-instructions:fix` to address verified findings from an existing audit or run `ai-instructions:audit` when needed.
+- Verify executable enforcement before removing prose. Use blinded evaluation for remaining guidance and defer evaluation-dependent pruning when the study cannot complete.
+- Package both skills in the Codex plugin and keep the standalone ZIP for audit.
+
 ## 0.2.0
 
 - Resolve Git subdirectory targets to the checkout root and report coverage across project areas, including sibling apps and shared packages.

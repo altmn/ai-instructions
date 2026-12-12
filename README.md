@@ -1,23 +1,33 @@
 # AI Instructions
 
-`ai-instructions:audit` helps maintainers decide which instructions belong in their agents' context and which can be enforced in code or tests. It reviews both development guidance and the instructions a shipped AI feature gives to its models.
+`ai-instructions:audit` reviews development guidance and the instructions a shipped AI feature gives its models. `ai-instructions:fix` addresses the findings, verifies replacement enforcement, and uses blinded evaluation to decide which remaining instructions to keep.
 
-## Use the skill
+## Install
 
-In [Releases](https://github.com/altmn/ai-instructions/releases), choose the plugin ZIP for Codex or the standalone ZIP for an Agent Skills host. The plugin contains the local marketplace manifest for Codex CLI installation. After extracting the plugin archive, run these commands with the path of the extracted `ai-instructions` directory.
+In [Releases](https://github.com/altmn/ai-instructions/releases), choose the Codex plugin ZIP for both skills or the standalone ZIP for `audit` on an Agent Skills host. After extracting the plugin archive, run these commands with the path of the extracted `ai-instructions` directory.
 
 ```sh
 codex plugin marketplace add /path/to/ai-instructions
 codex plugin add ai-instructions@ai-instructions-dev
 ```
 
-Open the project in Codex and invoke `$ai-instructions:audit`. Try this request in the project.
+## Audit a project
+
+Open the project in Codex and invoke `$ai-instructions:audit`.
 
 > $ai-instructions:audit Review development rules and runtime prompts across this project. Pay particular attention to handoffs and tool permissions in the support app.
 
 The audit covers the entire project, including sibling apps, shared packages, and nested rules. Starting in a Git subdirectory resolves to the checkout root. For a project without Git, start at the project root or supply `--repository-root`.
 
-The skill creates a private audit workspace with a concise report, project-area inventory, review status for discovered instruction sources, coverage gaps, recommendations, and an unrun evaluation plan. The maintainers retain control of any edits and can request a comparison using the project's test harness. The helper requires Python 3.10 or later.
+Audit leaves project sources unchanged. It creates a private workspace with a report, project-area inventory, review status for discovered sources, coverage gaps, recommendations, and an unrun evaluation plan. By default, it uses the project's ignored `.local` directory when available and the agent's data directory otherwise. The helpers require Python 3.10 or later.
+
+## Apply fixes
+
+> $ai-instructions:fix Address the audit findings and verify any checks that replace prose.
+
+Fix looks for a completed audit for the target checkout and checks it against the current files. You can also give it an explicit audit workspace path. If automatic discovery finds no usable match, fix runs the full audit first.
+
+Fix tests replacement enforcement before removing prose and preserves protected passages and human-facing documentation. It uses blinded trials to decide whether the remaining agent guidance earns retention. If the trials cannot complete, fix applies independently verified changes and reports which pruning decisions are deferred. Fix uses the same default report locations as audit. Blinded evaluation transcripts and run records stay in durable storage outside the project.
 
 ## What counts as evidence
 
@@ -35,7 +45,7 @@ python3 -I -B skills/audit/scripts/audit.py scan /path/to/project --output /path
 python3 -I -B skills/audit/scripts/audit.py render /path/to/new-audit
 ```
 
-The first command collects a snapshot. Prepare `review.json` using the [claim review format](skills/audit/references/review.md) before running the second command. Output lives outside the audited repository. Omit `--output` to create a private directory under the operating system's temporary directory.
+The first command collects a snapshot. Prepare `review.json` using the claim review format before running the second command. Omit `--output` to use the default workspace location. If you want a report in a tracked location, specify the destination and add `--allow-tracked-output` to both commands. [Claim review format](skills/audit/references/review.md)
 
 ## Develop
 

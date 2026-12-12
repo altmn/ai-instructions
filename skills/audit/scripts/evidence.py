@@ -43,13 +43,17 @@ def load_json(path: Path, *, limit: int = MAX_EVIDENCE_BYTES) -> dict:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise AuditError(f"{path.name} must be a regular file.")
         raw = stream.read(limit + 1)
+    return decode_json(raw, path.name, limit=limit)
+
+
+def decode_json(raw: bytes, name: str, *, limit: int) -> dict:
     if len(raw) > limit:
-        raise AuditError(f"{path.name} exceeds its {limit:,}-byte limit.")
+        raise AuditError(f"{name} exceeds its {limit:,}-byte limit.")
     try:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, RecursionError) as error:
-        raise AuditError(f"{path.name} must be a UTF-8 JSON object.") from error
-    return object_value(value, path.name)
+        raise AuditError(f"{name} must be a UTF-8 JSON object.") from error
+    return object_value(value, name)
 
 
 def write_json(path: Path, value: dict) -> None:
