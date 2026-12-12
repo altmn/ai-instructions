@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a problem with the audit or its packages.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version and host
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Use synthetic examples. Keep project evidence and credentials private.
+    validations:
+      required: true

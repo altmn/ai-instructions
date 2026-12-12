@@ -1,0 +1,47 @@
+name: Local contracts
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: local-contracts-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  standard-library:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      - name: Run the audit and release tests without site packages
+        run: python3 -I -B -S -m unittest discover -s tests -v
+      - name: Inspect packages from the checked out commit
+        run: python3 -I -B -S tools/build_release.py --output "${{ runner.temp }}/ai-instructions-release"
+  optional-validators:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+          check-latest: true
+      - name: Run the test suite on the latest stable Python
+        run: python3 -I -B -m unittest discover -s tests -v
+      - name: Verify published asset layout and checksums
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I -B "$GITHUB_WORKSPACE/tools/build_release.py" --output ai-instructions-release
+          cd ai-instructions-release
+          sha256sum -c SHA256SUMS
