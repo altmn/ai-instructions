@@ -5,6 +5,7 @@ skills/skill-builder/scripts/instruction_audit.py (Alex Allen, MIT).
 """
 from __future__ import annotations
 
+from codecs import getincrementaldecoder
 from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -18,11 +19,10 @@ import sys
 
 
 MAX_ENTRIES = 16_000
-MAX_FILE_BYTES = 1024 * 1024
-MAX_TOTAL_BYTES = 48 * 1024 * 1024
 MAX_IMPORTS = 512
 MAX_AGENT_SECTIONS = 256
 MAX_SKILL_LINKS = 512
+READ_CHUNK_BYTES = 256 * 1024
 
 MARKETPLACES = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
 IDE_DIRS = {".github", ".cursor", ".claude", ".windsurf"}
@@ -126,7 +126,8 @@ def fingerprint(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def read_member(root: Path, relative: Path, limit: int) -> bytes:
+def member_chunks(root: Path, relative: Path, *, limit: int | None = None) -> Iterator[bytes]:
+    """Yield a regular file's bytes and verify stability when the iterator is exhausted."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     with directory_handle(root, relative.parent) as directory:
         if isinstance(directory, int):
@@ -137,17 +138,56 @@ def read_member(root: Path, relative: Path, limit: int) -> bytes:
             expected = name.lstat()
         if linked(expected) or not stat.S_ISREG(expected.st_mode):
             raise OSError("Source must be a regular file.")
-        if expected.st_size > limit:
+        if limit is not None and expected.st_size > limit:
             raise OverflowError("The file exceeds the active byte budget.")
         with os.fdopen(os.open(name, flags, dir_fd=parent_fd), "rb") as stream:
             before = os.fstat(stream.fileno())
             if fingerprint(before) != fingerprint(expected):
                 raise RuntimeError("The file changed before it could be read.")
-            data = stream.read(limit + 1)
+            remaining = before.st_size
+            while remaining:
+                chunk = stream.read(min(READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+            extra = stream.read(1)
             after = os.fstat(stream.fileno())
-            if fingerprint(before) != fingerprint(after) or len(data) != after.st_size:
+            if remaining or extra or fingerprint(before) != fingerprint(after):
                 raise RuntimeError("The file changed while it was being read.")
-            return data
+
+
+def read_member(root: Path, relative: Path, limit: int) -> bytes:
+    return b"".join(member_chunks(root, relative, limit=limit))
+
+
+def hash_and_decode_member(root: Path, relative: Path) -> tuple[int, str, str | None]:
+    digest = sha256()
+    size = 0
+    decoder = getincrementaldecoder("utf-8")()
+    text_chunks: list[str] | None = []
+    for chunk in member_chunks(root, relative):
+        digest.update(chunk)
+        size += len(chunk)
+        if text_chunks is None:
+            continue
+        if b"\x00" in chunk:
+            text_chunks = None
+            continue
+        try:
+            text_chunks.append(decoder.decode(chunk))
+        except UnicodeDecodeError:
+            text_chunks = None
+
+    text = None
+    if text_chunks is not None:
+        try:
+            text_chunks.append(decoder.decode(b"", final=True))
+        except UnicodeDecodeError:
+            pass
+        else:
+            text = "".join(text_chunks).removeprefix("\ufeff")
+    return size, digest.hexdigest(), text
 
 
 def excluded(path: Path, *, allow_generated: bool) -> str | None:
@@ -221,30 +261,21 @@ class Inventory:
         if not stat.S_ISREG(info.st_mode):
             self.record(relative, None, "excluded", "Expected a regular file.")
             return
-        budget = MAX_TOTAL_BYTES - self.bytes_hashed
         try:
-            data = read_member(self.root, relative, min(MAX_FILE_BYTES, budget))
-        except OverflowError:
-            cap = "per-file" if info.st_size > MAX_FILE_BYTES else "total byte"
-            self.record(relative, info.st_size, "too_large", f"The file exceeds the {cap} budget.")
+            size, digest, text = hash_and_decode_member(self.root, relative)
         except RuntimeError:
             self.record(relative, info.st_size, "changed", "The file changed while being inspected.")
         except OSError:
             self.record(relative, info.st_size, "unreadable", "The file could not be read.")
         else:
-            self.bytes_hashed += len(data)
-            record = {"path": key, "bytes": len(data), "sha256": sha256(data).hexdigest(), "status": "hashed"}
-            if b"\x00" not in data:
-                try:
-                    text = data.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    pass
-                else:
-                    record["line_count"] = len(text.splitlines())
-                    self.sources[key] = text
-            self.files[key] = record
-            if "line_count" not in record and relative.suffix.lower() in TEXT_SUFFIXES:
+            self.bytes_hashed += size
+            record = {"path": key, "bytes": size, "sha256": digest, "status": "hashed"}
+            if text is not None:
+                record["line_count"] = len(text.splitlines())
+                self.sources[key] = text
+            elif relative.suffix.lower() in TEXT_SUFFIXES:
                 self.gap(relative, "File was inventoried as bytes. Text review requires a UTF-8 copy.")
+            self.files[key] = record
 
     def record(self, relative: Path, size: int | None, status: str, reason: str, **details) -> None:
         key = relative.as_posix()
@@ -400,7 +431,7 @@ def git_metadata(root: Path, nearest: Path | None) -> dict:
                 try:
                     head = read_member(root, Path(".git") / relative, 1024).decode("ascii").strip()
                 except FileNotFoundError:
-                    packed = read_member(root, Path(".git/packed-refs"), MAX_FILE_BYTES).decode("utf-8")
+                    packed = read_member(root, Path(".git/packed-refs"), 1024 * 1024).decode("utf-8")
                     head = next((line.split(" ", 1)[0] for line in packed.splitlines()
                                  if line.endswith(" " + relative.as_posix())), "")
         if COMMIT_ID.fullmatch(head):
@@ -727,9 +758,7 @@ def collect(
         "gaps": inventory.gaps,
         "coverage": {
             "scope": ".", "entries_screened": inventory.entries, "bytes_hashed": inventory.bytes_hashed,
-            "utf8_files": len(inventory.sources), "limits": {
-                "entries": MAX_ENTRIES, "file_bytes": MAX_FILE_BYTES, "total_bytes": MAX_TOTAL_BYTES,
-            },
+            "utf8_files": len(inventory.sources), "limits": {"entries": MAX_ENTRIES},
             "status": "partial" if any(not row.get("intentional") for row in inventory.gaps) else "screened",
             "basis": "Filesystem snapshot of the project root and its admitted contents.",
             "areas": inventory.areas(),

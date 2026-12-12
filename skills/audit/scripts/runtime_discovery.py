@@ -47,7 +47,6 @@ _GENERIC_ASSIGNMENT = re.compile(
     r"^\s*(?:(?:pub|let|mut|var|val|const|static|final|private|public|protected|internal|readonly|String|str|string)\s+)*"
     r"\$?([A-Za-z_]\w*)\s*(?::[^=]+)?[:=]\s*[\"'\x60]",
 )
-_MAX_SOURCE_CHARS = 1_000_000
 _MAX_JS_TOKENS = 100_000
 
 
@@ -666,9 +665,6 @@ def discover_runtime(sources: dict[str, str]) -> dict:
         if suffix not in _JS_SUFFIXES | _OTHER_SUFFIXES | _CONFIG_SUFFIXES | {".py"} and not is_template:
             continue
         if not text.strip():
-            continue
-        if len(text) > _MAX_SOURCE_CHARS:
-            discovery.gap(_locator(path, 1), "scan_limit", "The source exceeds the static scanner's per-file size limit.")
             continue
         if is_template:
             discovery.candidate(_locator(path, 1, len(text.splitlines())), "prompt_asset",
