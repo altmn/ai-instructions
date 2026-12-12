@@ -5,11 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 
 from evidence import AuditError
-from inventory import PROJECT_REPORTS, existing_directory, git_root, linked
+from inventory import PROJECT_REPORTS, existing_directory, git_output, git_root
 
 
 def agent_store() -> Path:
@@ -21,25 +20,9 @@ def private_project_path(root: Path, relative: Path) -> bool:
     if git_root(root) is None:
         return (relative.is_relative_to(PROJECT_REPORTS)
                 and not any((root / name).exists() for name in (".hg", ".svn")))
-    command = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
-    redirects = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"}
-    environment = {key: value for key, value in os.environ.items() if key not in redirects}
-    try:
-        if linked((root / ".git").lstat()):
-            return False
-        ignored = subprocess.run(
-            [*command, "check-ignore", "--quiet", "--no-index", "--", relative.as_posix() + "/"],
-            env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-        )
-        if ignored.returncode != 0:
-            return False
-        tracked = subprocess.run(
-            [*command, "ls-files", "-z", "--", relative.as_posix()],
-            env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return tracked.returncode == 0 and not tracked.stdout
+    path = relative.as_posix()
+    ignored = git_output(root, "check-ignore", "--quiet", "--no-index", "--", f"./{path}/")
+    return ignored is not None and git_output(root, "ls-files", "-z", "--", f":(literal){path}") == b""
 
 
 def ensure_directory(path: Path) -> Path:
