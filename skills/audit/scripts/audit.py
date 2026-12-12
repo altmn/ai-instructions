@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from evidence import AuditError, decode_json, import_evidence, index_sources, load_json, write_json
 from inventory import (
-    MAX_FILE_BYTES, collect, excluded, existing_directory, linked, member_info,
+    collect, excluded, existing_directory, linked, member_chunks, member_info,
     project_directory, read_member,
 )
 from report import discover_review_sources, render_evaluation, render_evidence, render_report, validate_review
@@ -122,11 +122,13 @@ def verify_review_inputs(workspace: Path, root: Path, snapshot: dict, review: di
         relative = Path(name)
         if relative.anchor or ".." in relative.parts or not relative.parts or excluded(relative, allow_generated=True):
             raise AuditError(f"The audit contains an invalid evidence path: {name!r}.")
+        digest = hashlib.sha256()
         try:
-            data = read_member(root if origin == "project" else workspace, relative, MAX_FILE_BYTES)
-        except (OSError, RuntimeError, OverflowError) as error:
+            for chunk in member_chunks(root if origin == "project" else workspace, relative):
+                digest.update(chunk)
+        except (OSError, RuntimeError) as error:
             raise AuditError(f"Audit evidence is unavailable: {name!r}.") from error
-        if hashlib.sha256(data).hexdigest() != snapshot["sources"][origin][name]["sha256"]:
+        if digest.hexdigest() != snapshot["sources"][origin][name]["sha256"]:
             raise AuditError(f"Audit evidence has changed: {name!r}.")
 
 

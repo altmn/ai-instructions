@@ -169,21 +169,32 @@ See \u0060@docs/inline.md\u0060 in this example.
         with self.assertRaisesRegex(ValueError, "real directories"):
             inventory.collect(self.root / "linked")
 
-    def test_hashes_use_exact_bytes_and_text_limits_are_visible(self):
-        data = b"\xef\xbb\xbf# Agent guidance\r\nDo work.\r\n"
+    def test_hashes_use_exact_bytes_and_only_utf8_text_is_indexed(self):
+        guidance = "# Agent guidance\r\nDo work. é\r\n"
+        data = guidance.encode("utf-8-sig")
         self.write("AGENTS.md", data)
-        self.write("large.py", b"a" * 65)
-        self.write("non_utf8.py", b"\xff\x00")
-        with patch.object(inventory, "MAX_FILE_BYTES", 64):
+        self.write("non_utf8.py", b"print('hello')\n\xc3")
+        self.write("binary.bin", b"text before a NUL\x00")
+        with patch.object(inventory, "READ_CHUNK_BYTES", 1):
             result, sources = inventory.collect(self.root)
         records = {row["path"]: row for row in result["files"]}
         self.assertEqual(records["AGENTS.md"]["sha256"], sha256(data).hexdigest())
         self.assertEqual(records["AGENTS.md"]["bytes"], len(data))
         self.assertEqual(records["AGENTS.md"]["line_count"], 2)
-        self.assertEqual(sources["AGENTS.md"], "# Agent guidance\r\nDo work.\r\n")
-        self.assertEqual(records["large.py"]["status"], "too_large")
-        self.assertNotIn("non_utf8.py", sources)
+        self.assertEqual(sources, {"AGENTS.md": guidance})
+        self.assertEqual(records["non_utf8.py"]["status"], "hashed")
+        self.assertEqual(records["binary.bin"]["status"], "hashed")
         self.assertEqual(result["coverage"]["status"], "partial")
+
+    def test_chunked_reads_reject_files_that_change_while_open(self):
+        source = self.write("source.txt", b"abcdefgh")
+        with patch.object(inventory, "READ_CHUNK_BYTES", 4):
+            chunks = inventory.member_chunks(self.root, Path("source.txt"))
+            self.assertEqual(next(chunks), b"abcd")
+            with source.open("ab") as stream:
+                stream.write(b"i")
+            with self.assertRaisesRegex(RuntimeError, "changed while it was being read"):
+                list(chunks)
 
     def test_portable_plugin_and_local_marketplace_register_skills(self):
         self.write("plugin.json", json.dumps({"name": "sample", "extensions": {"com.openai": {}}}))

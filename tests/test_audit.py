@@ -119,6 +119,28 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Status: unrun", Path(paths["evaluation_plan"]).read_text())
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.target.iterdir()})
 
+    def test_large_sources_are_discovered_and_verified_after_large_binary_files(self):
+        artifact_size = 49 * 1024 * 1024
+        with (self.target / "artifact.bin").open("wb") as artifact:
+            artifact.truncate(artifact_size)
+        self.write("large.py", "# " + "x" * (1024 * 1024) + "\n"
+                   "client.responses.create(instructions='Keep the confirmation instruction.')\n")
+
+        snapshot = self.prepare()
+        inventory = snapshot["inventory"]
+        records = {row["path"]: row for row in inventory["files"]}
+        self.assertEqual(records["artifact.bin"]["status"], "hashed")
+        self.assertNotIn("artifact.bin", snapshot["sources"]["project"])
+        self.assertGreater(inventory["coverage"]["bytes_hashed"], artifact_size)
+        self.assertEqual(inventory["coverage"]["status"], "screened")
+        self.assertTrue(any(row["source"] == citation("large.py", 2) and row["status"] == "statically_bound"
+                            for row in snapshot["runtime"]["findings"]))
+
+        self.save_review(snapshot, [])
+        report = self.run_cli("render", self.output)
+        self.assertIn("large.py", Path(report["evidence"]).read_text(encoding="utf-8"))
+        self.assertEqual(self.run_cli("locate", self.target, "--audit", self.output)["status"], "found")
+
     def test_subdirectory_audit_requires_sibling_review_and_reports_dispositions(self):
         self.write(".git/HEAD", "0" * 40)
         self.write("apps/web/AGENTS.md", "Read the web build errors before changing routing.\n")

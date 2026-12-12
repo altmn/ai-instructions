@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-instructions",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Audit the instructions that development agents and AI applications receive and address the findings.",
   "author": {
     "name": "Alex Allen",
@@ -41,7 +41,7 @@
       },
       "publication": {
         "countries": [],
-        "release_notes": "Adds the fix skill to reuse audit findings, verify replacement enforcement, and run blinded evaluations. The standalone ZIP continues to provide audit."
+        "release_notes": "Removes per-file and total byte caps from project audits so large source files can be scanned and verified."
       }
     }
   }

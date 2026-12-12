@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Remove the 1 MiB per-file and 48 MiB total limits on project scanning. Hash file contents in chunks.
+- Discover runtime instructions in larger source files and verify those files when reusing a completed audit.
+
 ## 0.3.0
 
 - Add `ai-instructions:fix` to address verified findings from an existing audit or run `ai-instructions:audit` when needed.
