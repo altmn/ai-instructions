@@ -113,7 +113,7 @@ class EvaluationTests(unittest.TestCase):
 
 class ReportEvidenceTests(unittest.TestCase):
     def test_prioritizes_tracked_gaps_and_preserves_verification_provenance(self):
-        gaps = [{"path": f".generated/{index}.js", "reason": "Local artifact.", "intentional": True}
+        gaps = [{"path": f".generated/{index}.js", "reason": "Local artifact.", "scope_exclusion": True}
                 for index in range(60)]
         gaps.append({"path": "packages/example/AGENTS.md", "reason": "Cannot read source.", "tracked": True})
         snapshot = {"inventory": {"files": [], "gaps": gaps, "coverage": {}}, "supplied": {"observations": []}}
@@ -125,7 +125,7 @@ class ReportEvidenceTests(unittest.TestCase):
         self.assertIn("Tracked paths: 1", rendered)
         self.assertIn("Expected exclusions on other paths: 60", rendered)
         self.assertLess(rendered.index("packages/example/AGENTS.md"), rendered.index(".generated/0.js"))
-        self.assertIn("11 additional gaps and exclusions", rendered)
+        self.assertIn("10 additional automatic exclusions", rendered)
         self.assertIn("136 tests passed.", rendered)
         self.assertIn("Command: pnpm test", rendered)
         self.assertIn("Delegated summary: Release reviewer summary", rendered)

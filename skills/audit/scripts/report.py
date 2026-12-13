@@ -6,6 +6,7 @@ from collections import Counter
 import re
 
 from evidence import AuditError, array_value, locator, object_value
+from review_coverage import covered_lines, covers_source, validate_coverage, validate_ranges
 
 
 ASSESSMENTS = {
@@ -36,6 +37,8 @@ def discover_review_sources(snapshot: dict) -> list[dict]:
     for row in supplied["exports"] + supplied["observations"]:
         if "source" in row:
             counts[source_key("development", row["source"])] += 1
+        elif "source_path" in row:
+            counts[("project", row["source_path"], "development")] += 1
     return [{"origin": origin, "path": path, "surface": surface, "signals": signals}
             for (origin, path, surface), signals in sorted(counts.items())]
 
@@ -173,7 +176,6 @@ def validate_score(value: object) -> dict:
 
 
 def validate_source_reviews(value: object, snapshot: dict, findings: list[dict]) -> list[dict]:
-    required = {source_key(row["surface"], row) for row in snapshot.get("review_sources", [])}
     findings_keys = {source_key(row["surface"], row["instruction"]) for row in findings}
     sources = snapshot["sources"]
     reviews = {}
@@ -189,12 +191,24 @@ def validate_source_reviews(value: object, snapshot: dict, findings: list[dict])
             raise AuditError(f"Source review repeats {path} for {surface}.")
         if key in findings_keys and status in {"out_of_scope", "unreviewed"}:
             raise AuditError(f"Findings for {path} require a reviewed or partly reviewed source.")
+        total = sources[origin][path]["lines"]
+        ranges = validate_ranges(row.get("ranges"), total, f"Source review for {path!r}")
+        if status in {"reviewed", "out_of_scope"} and not covers_source(ranges, total):
+            raise AuditError(f"The {status} disposition for {path!r} requires full source coverage.")
+        if status == "unreviewed" and ranges:
+            raise AuditError(f"The unreviewed disposition for {path!r} cannot record reviewed ranges.")
         reviews[key] = {"origin": origin, "path": path, "surface": surface, "status": status,
-                        "basis": text_field(row.get("basis"), "source review basis", limit=1000)}
-    missing = sorted((required | findings_keys) - reviews.keys())
+                        "ranges": ranges, "basis": text_field(row.get("basis"), "source review basis", limit=1000)}
+    missing = sorted(findings_keys - reviews.keys())
     if missing:
-        examples = ", ".join(f"{path} ({surface})" for _, path, surface in missing[:5])
-        raise AuditError(f"source_review must account for {len(missing)} more instruction sources, including {examples}.")
+        raise AuditError(f"Findings for {missing[0][1]!r} require a source review.")
+    for finding in findings:
+        instruction = finding["instruction"]
+        review = reviews[source_key(finding["surface"], instruction)]
+        first, last = instruction["start_line"], instruction["end_line"]
+        covered = sum(max(0, min(end, last) - max(start, first) + 1) for start, end in review["ranges"])
+        if covered != last - first + 1:
+            raise AuditError(f"Findings for {instruction['path']!r} must cite reviewed lines.")
     return [reviews[key] for key in sorted(reviews)]
 
 
@@ -215,19 +229,21 @@ def validate_verification_runs(value: object) -> list[dict]:
 
 
 def validate_review(review: dict, snapshot: dict) -> dict:
-    if type(review.get("schema")) is not int or review["schema"] != 1:
-        raise AuditError("The review requires schema 1.")
+    if type(review.get("schema")) is not int or review["schema"] != 2:
+        raise AuditError("The review requires schema 2 with full coverage records.")
     if review.get("snapshot_id") != snapshot["snapshot_id"]:
         raise AuditError("The review must name the snapshot ID it was prepared against.")
-    notes = [text_field(note, "coverage note") for note in array_value(review.get("coverage_notes"), "coverage notes")]
-    if not notes:
-        raise AuditError("Describe what the audit screened and which claims remain unreviewed in coverage_notes.")
+    notes = [text_field(note, "coverage note") for note in array_value(review.get("coverage_notes", []), "coverage notes")]
     findings = [validate_finding(value, snapshot["sources"], number)
-                for number, value in enumerate(array_value(review.get("findings"), "findings", limit=32_000), 1)]
-    result = {"schema": 1, "snapshot_id": review["snapshot_id"], "coverage_notes": notes, "findings": findings,
-              "evaluation": validate_evaluation(review.get("evaluation"), findings_count=len(findings))}
-    if "review_sources" in snapshot or "source_review" in review:
-        result["source_review"] = validate_source_reviews(review.get("source_review"), snapshot, findings)
+                for number, value in enumerate(array_value(review.get("findings", []), "findings", limit=32_000), 1)]
+    source_review = validate_source_reviews(review.get("source_review", []), snapshot, findings)
+    coverage = validate_coverage(review.get("coverage"), snapshot, source_review)
+    result = {"schema": 2, "snapshot_id": review["snapshot_id"], "coverage_notes": notes, "findings": findings,
+              "source_review": source_review, "coverage": coverage}
+    if coverage["complete"] and not notes:
+        raise AuditError("A complete review requires coverage notes describing the scope screening and review.")
+    if coverage["complete"] or "evaluation" in review:
+        result["evaluation"] = validate_evaluation(review.get("evaluation"), findings_count=len(findings))
     if "verification_runs" in review:
         result["verification_runs"] = validate_verification_runs(review["verification_runs"])
     return result
@@ -246,6 +262,8 @@ def cite(source: dict) -> str:
 
 
 def render_report(snapshot: dict, review: dict) -> str:
+    if not review["coverage"]["complete"]:
+        raise AuditError("An incomplete review cannot produce an audit report.")
     inventory = snapshot["inventory"]
     coverage = inventory["coverage"]
     findings = review["findings"]
@@ -257,7 +275,7 @@ def render_report(snapshot: dict, review: dict) -> str:
              f"{'Project root' if whole_project else 'Scanned directory'}: {inline(scope)}", ""]
     if inventory["target"] != scope:
         lines.extend([f"Requested starting directory: {inline(inventory['target'])}", ""])
-    lines.extend([f"Snapshot: `{snapshot['snapshot_id']}`", "",
+    lines.extend(["Status: complete for the internal codebase instruction scope.", "", f"Snapshot: `{snapshot['snapshot_id']}`", "",
                   f"The scanner indexed {coverage['utf8_files']:,} UTF-8 text files from "
                   f"{len(inventory['files']):,} file records and reported {len(inventory['development']):,} "
                   "development instruction signals.", ""])
@@ -268,14 +286,13 @@ def render_report(snapshot: dict, review: dict) -> str:
     lines.extend([f"The scanner matched {observed:,} instruction references in supplied traces. The inventory "
                   f"records {gaps:,} gaps and exclusions. See [Evidence](EVIDENCE.md#discovery-gaps) for the breakdown.", "",
                   "## Review coverage", ""])
-    if "source_review" in review:
-        counts = Counter(row["status"] for row in review["source_review"])
-        lines.extend([f"The source review records dispositions for {sum(counts.values()):,} instruction sources.",
-                      " | ".join(f"{label}: {counts[key]:,}" for key, label in REVIEW_STATUSES.items()), ""])
-        if counts["partial"] or counts["unreviewed"]:
-            lines.extend(["The claim review is incomplete. See [Evidence](EVIDENCE.md) for source dispositions.", ""])
-    if coverage["status"] == "partial":
-        lines.extend(["Discovery has unresolved coverage gaps. See [Evidence](EVIDENCE.md) for affected paths.", ""])
+    totals = review["coverage"]["totals"]
+    counts = Counter(row["status"] for row in review["source_review"])
+    lines.extend([f"Scope screening covered all {totals['files']:,} indexed project text files and their "
+                  f"{totals['file_lines']:,} lines. The [coverage ledger](review.json) records the ranges.", "",
+                  f"Instruction review covered {counts['reviewed']:,} sources. Scope review ruled out "
+                  f"{counts['out_of_scope']:,} candidates. All {totals['gaps']:,} discovery gaps and exclusions "
+                  "have dispositions.", ""])
     if runs := review.get("verification_runs"):
         lines.extend([f"See [verification runs](EVIDENCE.md#verification-runs) for the recorded results and provenance of "
                       f"{len(runs):,} checks.", ""])
@@ -305,13 +322,14 @@ def render_evidence(snapshot: dict, review: dict) -> str:
             name = "Root files" if area["path"] == "." else inline(area["path"])
             lines.append(f"| {name} | {area['files']} | {area['utf8_files']} | {area['bytes_hashed']:,} | {area['gaps']} |")
         lines.append("")
-    lines.extend(render_gaps(inventory["gaps"]))
+    lines.extend(render_gaps(inventory["gaps"], review.get("coverage", {}).get("gaps", [])))
     lines.extend(["## Supplied request evidence", ""])
     observations = snapshot["supplied"]["observations"]
     if not observations:
         lines.append("No request observations were supplied.")
     for observation in observations[:50]:
-        location = cite(observation["source"]) if "source" in observation else inline(observation.get("reference", "Source unavailable"))
+        location = cite(observation["source"]) if "source" in observation else inline(
+            observation.get("source_path", observation.get("reference", "Source unavailable")))
         status = observation.get("reason", "Source and digest matched the supplied request.")
         exposure = observation["exposure"].replace("_", " ")
         lines.append(f"- {inline(observation['request_id'])} · {location} · {inline(observation['role'])} "
@@ -345,30 +363,68 @@ def render_evidence(snapshot: dict, review: dict) -> str:
     return "\n".join(lines)
 
 
-def render_gaps(gaps: list[dict]) -> list[str]:
+def render_progress(snapshot: dict, review: dict) -> str:
+    coverage = review["coverage"]
+    totals = coverage["totals"]
+    lines = ["# Instruction review progress", "", "**Status: incomplete.**", "",
+             f"Project root: {inline(snapshot['inventory']['root'])}", "", f"Snapshot: `{snapshot['snapshot_id']}`", "",
+             f"Fully screened {totals['screened_files']:,} of {totals['files']:,} indexed project text files "
+             f"({totals['screened_lines']:,} of {totals['file_lines']:,} lines).",
+             f"Recorded final dispositions for {totals['decided_sources']:,} of {totals['source_candidates']:,} candidates.",
+             f"Accounted for {totals['settled_gaps']:,} of {totals['gaps']:,} discovery gaps and exclusions.",
+             "", "## Blockers", "", *(f"- {inline(item)}" for item in coverage["blockers"])]
+    indexed = snapshot["sources"]["project"]
+    screened = {row["path"]: covered_lines(row["ranges"]) for row in coverage["files"]}
+    pending_files = [(path, screened.get(path, 0), info["lines"]) for path, info in sorted(indexed.items())
+                     if screened.get(path) != info["lines"]]
+    if pending_files:
+        lines.extend(["", "## Pending scope screening", "",
+                      *(f"- {inline(path)} · {done:,} of {total:,} lines" for path, done, total in pending_files)])
+    sources = {source_key(row["surface"], row): "unreviewed" for row in snapshot["review_sources"]}
+    sources.update({source_key(row["surface"], row): row["status"] for row in review["source_review"]})
+    pending_sources = [(origin, path, status) for (origin, path, _), status in sorted(sources.items())
+                       if status in {"partial", "unreviewed"}]
+    if pending_sources:
+        lines.extend(["", "## Pending instruction review", "",
+                      *(f"- {'Supplied export ' if origin == 'export' else ''}{inline(path)} · {REVIEW_STATUSES[status]}"
+                        for origin, path, status in pending_sources)])
+    lines.extend(["", "[Coverage ledger](review.json) · [Inventory](../snapshot.json)", ""])
+    return "\n".join(lines)
+
+
+def render_gaps(gaps: list[dict], dispositions: list[dict]) -> list[str]:
     lines = ["## Discovery gaps", ""]
     if not gaps:
         return [*lines, "Discovery recorded no gaps or exclusions.", ""]
     groups = {"Tracked paths": [], "Other discovery gaps": [], "Expected exclusions on other paths": []}
-    for gap in gaps:
-        group = ("Tracked paths" if gap.get("tracked") else
-                 "Expected exclusions on other paths" if gap.get("intentional") else "Other discovery gaps")
-        groups[group].append(gap)
+    reviewed = {item["gap"]: item for item in dispositions}
+    for number, gap in enumerate(gaps, 1):
+        group = ("Tracked paths" if gap.get("tracked") else "Expected exclusions on other paths"
+                 if gap.get("scope_exclusion") and number not in reviewed else "Other discovery gaps")
+        groups[group].append((number, gap))
     lines.extend([*(f"- {group}: {len(rows):,}" for group, rows in groups.items()), ""])
-    remaining = 50
+    remaining_examples = 50
+    omitted = 0
     for group, rows in groups.items():
-        if not rows or not remaining:
+        if not rows:
             continue
         lines.extend([f"### {group}", ""])
-        for gap in rows[:remaining]:
+        for number, gap in rows:
+            disposition = reviewed.get(number)
+            if gap.get("scope_exclusion") and disposition is None and not gap.get("tracked"):
+                if remaining_examples == 0:
+                    omitted += 1
+                    continue
+                remaining_examples -= 1
             source = gap.get("source")
             place = cite(source) if source else inline(gap.get("path", "Project scope"))
-            prefix = "Expected exclusion. " if gap.get("intentional") else ""
-            lines.append(f"- {place} · {prefix}{inline(gap['reason'])}")
-        remaining -= min(remaining, len(rows))
+            lines.append(f"- Gap {number} · {place} · {inline(gap['reason'])}")
+            if disposition:
+                lines.append(f"  - {disposition['status'].replace('_', ' ').capitalize()}. {inline(disposition['basis'])}")
+                lines.extend(f"  - {cite(ref)}" for ref in disposition["evidence"])
         lines.append("")
-    if omitted := len(gaps) - (50 - remaining):
-        lines.extend([f"The [snapshot](../snapshot.json) records {omitted:,} additional gaps and exclusions.", ""])
+    if omitted:
+        lines.extend([f"The [snapshot](../snapshot.json) records {omitted:,} additional automatic exclusions.", ""])
     return lines
 
 

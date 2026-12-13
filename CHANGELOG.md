@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Require full text screening, instruction review, and discovery gap dispositions before writing a completed audit. Incomplete reviews produce a progress record.
+- Recheck project inputs and rendered evidence before using an audit for fixes. Start a fresh audit when upgrading from an older version.
+- Delegate independent batches when subagents are available and permitted. Apply the same completeness standard to comparable workflows in skills under review or development.
+
 ## 0.4.0
 
 - Focus audits and fixes on internal guidance for agents working on a codebase. Start a fresh audit when upgrading from a release that covered product and public instructions.
