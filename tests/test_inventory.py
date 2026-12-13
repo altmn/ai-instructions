@@ -106,9 +106,106 @@ class InventoryTest(unittest.TestCase):
                          {"files": 4, "hashed": 1, "utf8_files": 1, "missing": 2})
         self.assertTrue(records["AGENTS.md"]["tracked"])
         self.assertTrue(gaps[".env.example"]["tracked"])
+        self.assertFalse(gaps[".env.example"]["scope_exclusion"])
         self.assertTrue(gaps["build"]["tracked"])
+        self.assertFalse(gaps["build"]["scope_exclusion"])
         self.assertTrue(gaps["removed.md"]["tracked"])
+        self.assertTrue(gaps["removed.md"]["blocking"])
         self.assertFalse(gaps["tmp/.env.local"].get("tracked", False))
+        self.assertTrue(gaps["tmp/.env.local"]["scope_exclusion"])
+
+    def test_ignored_output_and_audit_workspaces_do_not_screen_arbitrary_project_subtrees(self):
+        subprocess.run(["git", "-C", str(self.root), "init", "--quiet"], check=True, capture_output=True)
+        self.write(".gitignore", "node_modules/\ndist/\n")
+        self.write("node_modules/pkg/SKILL.md", "Third-party fixture.\n")
+        self.write("build/AGENTS.md", "Authored root in a conventional output directory.\n")
+        self.write("dist/AGENTS.md", "An ignored name alone does not establish a generated file.\n")
+        self.write("app/credentials/AGENTS.md", "A familiar name can also denote a project component.\n")
+        output = self.write("checks/project-audit/review.json", '{"generated": true}\n').parent
+
+        result, sources = inventory.collect(self.root, report_workspace=output)
+        gaps = {gap["path"]: gap for gap in result["gaps"]}
+        self.assertTrue(gaps["node_modules"]["scope_exclusion"])
+        self.assertFalse(gaps["build"]["scope_exclusion"])
+        self.assertFalse(gaps["dist"]["scope_exclusion"])
+        self.assertFalse(gaps["app/credentials"]["scope_exclusion"])
+        self.assertTrue(gaps["checks/project-audit"]["scope_exclusion"])
+        self.assertNotIn("checks/project-audit/review.json", sources)
+        self.assertEqual(result["coverage"]["report_workspace"], "checks/project-audit")
+
+        result, sources = inventory.collect(self.root, extra_paths=[Path("node_modules"), Path("build")])
+        self.assertIn("node_modules/pkg/SKILL.md", sources)
+        self.assertIn("build/AGENTS.md", sources)
+        self.assertEqual(result["coverage"]["extra_paths"], ["build", "node_modules"])
+
+    def test_nested_checkouts_and_report_workspaces_cannot_hide_tracked_sources(self):
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(self.root), *arguments], check=True, capture_output=True)
+
+        git("init", "--quiet")
+        self.write("nested/AGENTS.md", "Instructions tracked by the parent checkout.\n")
+        self.write(".local/ai-instructions/AGENTS.md", "Tracked internal instructions.\n")
+        missing = self.write("review/AGENTS.md", "A missing tracked path in the output workspace.\n")
+        git("add", "--", "nested/AGENTS.md", ".local/ai-instructions/AGENTS.md", "review/AGENTS.md")
+        self.write("nested/.git", "gitdir: /outside\n")
+        missing.unlink()
+
+        result, _ = inventory.collect(self.root, report_workspace=missing.parent)
+        gaps = {row["path"]: row for row in result["gaps"]}
+        for path in ("nested", ".local/ai-instructions", "review"):
+            with self.subTest(path=path):
+                self.assertTrue(gaps[path]["tracked"])
+                self.assertTrue(gaps[path]["blocking"])
+                self.assertFalse(gaps[path]["scope_exclusion"])
+
+    def test_tracked_instruction_under_conventional_output_must_be_admitted(self):
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(self.root), *arguments], check=True, capture_output=True)
+
+        git("init", "--quiet")
+        self.write("build/AGENTS.md", "Instructions tracked in a conventional output directory.\n")
+        git("add", "--", "build/AGENTS.md")
+
+        result, sources = inventory.collect(self.root)
+        gap = next(row for row in result["gaps"] if row["path"] == "build/AGENTS.md")
+        self.assertNotIn("build/AGENTS.md", sources)
+        self.assertTrue(gap["blocking"])
+        self.assertIn("--extra-path", gap["reason"])
+
+        result, sources = inventory.collect(self.root, extra_paths=[Path("build")])
+        self.assertIn("build/AGENTS.md", sources)
+        self.assertFalse(any(gap.get("blocking") for gap in result["gaps"]))
+
+    def test_uninitialized_gitlink_is_an_independent_project(self):
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(self.root), *arguments], check=True, capture_output=True)
+
+        git("init", "--quiet")
+        git("update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},third-party")
+        result, sources = inventory.collect(self.root)
+        gap = next(row for row in result["gaps"] if row["path"] == "third-party")
+        self.assertEqual(sources, {})
+        self.assertTrue(gap["scope_exclusion"])
+        self.assertTrue(gap["tracked"])
+        self.assertFalse(gap.get("blocking", False))
+
+    def test_unavailable_index_and_directory_are_completion_blockers(self):
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        self.write("app/AGENTS.md", "An unreadable directory can conceal guidance.\n")
+        children = inventory.Inventory.children
+
+        def inaccessible(instance, relative):
+            if relative == Path("app"):
+                raise PermissionError("restricted fixture")
+            return children(instance, relative)
+
+        with patch.object(inventory.Inventory, "children", new=inaccessible), patch.object(
+            inventory, "git_index_paths", return_value=None
+        ):
+            result, _ = inventory.collect(self.root)
+        gaps = {row["path"]: row for row in result["gaps"]}
+        self.assertTrue(gaps["."]["blocking"])
+        self.assertTrue(gaps["app"]["blocking"])
 
     def test_explicit_project_root_includes_siblings_without_treating_examples_as_imports(self):
         self.write("CLAUDE.md", """# Notes
@@ -170,6 +267,7 @@ See \u0060@docs/inline.md\u0060 in this example.
         areas = {area["path"]: area for area in result["coverage"]["areas"]}
         self.assertEqual(areas["app"]["gaps"], 1)
         self.assertEqual(areas["services"]["gaps"], 1)
+        self.assertTrue(all(gap.get("blocking", False) for gap in result["gaps"] if "budget" in gap["reason"]))
 
     def test_nested_checkout_is_identified_even_when_enumeration_budget_is_limited(self):
         self.write("vendor/a.md", "Separate project instructions.\n")
@@ -212,6 +310,32 @@ See \u0060@docs/inline.md\u0060 in this example.
         self.assertEqual(records["non_utf8.py"]["status"], "hashed")
         self.assertEqual(records["binary.bin"]["status"], "hashed")
         self.assertEqual(result["coverage"]["status"], "partial")
+
+    def test_encoded_guidance_and_unidentified_binary_remain_visible(self):
+        self.write("AGENTS.md", "Internal instructions.\n".encode("utf-16"))
+        self.write("unclear", b"codebase\0other bytes")
+        self.write("assets/example.png", b"\x89PNG\r\n\x1a\nfixture")
+        self.write("assets/mislabeled.png", b"\0unknown data")
+        result, _ = inventory.collect(self.root)
+        gaps = {row["path"]: row for row in result["gaps"]}
+        self.assertTrue(gaps["AGENTS.md"]["blocking"])
+        self.assertFalse(gaps["unclear"]["blocking"])
+        self.assertIn("assets/mislabeled.png", gaps)
+        self.assertNotIn("assets/example.png", gaps)
+
+    def test_lfs_placeholder_cannot_be_reviewed_as_the_instruction_file(self):
+        pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 83000\n"
+        self.write("AGENTS.md", pointer)
+        self.write("guide/document.md", pointer)
+        result, sources = inventory.collect(self.root)
+        gaps = {row["path"]: row for row in result["gaps"]}
+        files = {row["path"]: row for row in result["files"]}
+        self.assertNotIn("AGENTS.md", sources)
+        self.assertTrue(gaps["AGENTS.md"]["blocking"])
+        self.assertIn("Git LFS placeholder", gaps["AGENTS.md"]["reason"])
+        self.assertNotIn("guide/document.md", sources)
+        self.assertIn("guide/document.md", gaps)
+        self.assertEqual(files["AGENTS.md"]["content_kind"], "lfs_pointer")
 
     def test_chunked_reads_reject_files_that_change_while_open(self):
         source = self.write("source.txt", b"abcdefgh")
@@ -258,6 +382,57 @@ See \u0060@docs/inline.md\u0060 in this example.
         self.assertEqual(references[0]["binding"]["start_line"], 1)
         self.assertEqual(len(result["gaps"]), 1)
         self.assertEqual(result["gaps"][0]["source"]["start_line"], 6)
+
+    def test_unavailable_internal_bindings_block_and_empty_bindings_can_be_screened(self):
+        self.write("CLAUDE.md", "@missing.md\n@legacy.md\n@empty.md\n")
+        self.write("legacy.md", "Extended encoding.\n".encode("utf-16"))
+        self.write("empty.md", "")
+        self.write("skills/audit/SKILL.md", "[Review instructions](references/missing.md)\n"
+                   "[Older rules](references/unreadable.md)\n[Empty policy](references/empty.md)\n"
+                   "[Working instructions](references/Policy%20Guide.md)\n")
+        self.write("skills/audit/references/unreadable.md", "Extended encoding.\n".encode("utf-16"))
+        self.write("skills/audit/references/empty.md", "")
+        self.write("skills/audit/references/Policy Guide.md", "Use the working instructions.\n")
+
+        result, sources = inventory.collect(self.root)
+        binding_gaps = {row["target"]: row for row in result["gaps"] if "target" in row}
+        self.assertEqual(set(binding_gaps), {"missing.md", "legacy.md", "skills/audit/references/missing.md",
+                                             "skills/audit/references/unreadable.md"})
+        self.assertTrue(all(row["blocking"] for row in binding_gaps.values()))
+        self.assertEqual(sources["empty.md"], "")
+        self.assertEqual(sources["skills/audit/references/empty.md"], "")
+        self.assertIn("skills/audit/references/Policy Guide.md",
+                      {row["source"]["path"] for row in result["development"]})
+
+    def test_late_sections_and_links_are_discovered(self):
+        self.write("guide.md", "## Guidance for coding agents\nUse project checks.\n" * 300)
+        self.write("skills/audit/SKILL.md", "[Review instructions](references/review.md)\n" * 520
+                   + "[Other instructions](../shared/POLICY)\n")
+        self.write("skills/audit/references/review.md", "Use the project policy.\n")
+        self.write("skills/shared/POLICY", "Retain the relevant guidance.\n")
+        self.write(".cursor/rules/checks.mdc", "---\n" + "# Detail\n" * 210 + "alwaysApply: true\n---\nCheck CI.\n")
+
+        result, _ = inventory.collect(self.root)
+        self.assertFalse(result["gaps"])
+        sections = [row for row in result["development"] if row["kind"] == "agent_facing_section"]
+        self.assertEqual(len(sections), 300)
+        self.assertEqual(sections[-1]["source"]["end_line"], 600)
+        references = [row for row in result["development"] if row["kind"] == "skill_reference"]
+        self.assertEqual(len(references), 521)
+        self.assertEqual(references[-1]["source"]["path"], "skills/shared/POLICY")
+        rule = next(row for row in result["development"] if row["kind"] == "cursor_rule")
+        self.assertEqual(rule["binding"]["start_line"], 212)
+
+    def test_deep_claude_imports_remain_discoverable(self):
+        self.write("CLAUDE.md", "@imports/0.md\n")
+        for number in range(6):
+            self.write(f"imports/{number}.md", f"@{number + 1}.md\n")
+        self.write("imports/6.md", "Late candidate rule.\n")
+
+        result, _ = inventory.collect(self.root)
+        deep = next(row for row in result["development"] if row["source"]["path"] == "imports/6.md")
+        self.assertEqual(deep["status"], "candidate")
+        self.assertFalse(result["gaps"])
 
 
 if __name__ == "__main__":

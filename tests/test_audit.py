@@ -56,9 +56,15 @@ class AuditTest(unittest.TestCase):
         return json.loads(Path(result["snapshot"]).read_text(encoding="utf-8"))
 
     def save_review(self, snapshot, findings):
-        review = {"schema": 1, "snapshot_id": snapshot["snapshot_id"],
+        def ranges(source):
+            return [[1, source["lines"]]] if source["lines"] else []
+
+        review = {"schema": 2, "snapshot_id": snapshot["snapshot_id"],
                   "coverage_notes": ["Reviewed internal coding-agent guidance in the support component."],
+                  "coverage": {"files": [{"path": path, "ranges": ranges(source)}
+                                         for path, source in snapshot["sources"]["project"].items()], "gaps": []},
                   "source_review": [{"path": row["path"], "surface": row["surface"], "origin": row["origin"],
+                                     "ranges": ranges(snapshot["sources"][row["origin"]][row["path"]]),
                                      "status": "reviewed", "basis": "Read the candidate and traced its instruction role."}
                                     for row in snapshot["review_sources"]],
                   "findings": findings,
@@ -141,9 +147,24 @@ class AuditTest(unittest.TestCase):
         evidence.write_text(json.dumps(record), encoding="utf-8")
         self.assertIn("Evidence exposure", self.run_cli(*scan, expect_success=False))
 
+    def test_supplied_project_source_requires_text_and_remains_a_candidate_with_stale_lines(self):
+        evidence = self.scratch / "evidence.json"
+        evidence.write_text(json.dumps({"schema": 1, "scope": "codebase", "requests": [{
+            "id": "historical-run", "instructions": [{"role": "agent", "exposure": "startup_injected",
+                "source": citation("teams/policy.md", 8), "sha256": "0" * 64}]}]}), encoding="utf-8")
+        scan = ("scan", self.target, "--output", self.output, "--evidence", evidence)
+        self.assertIn("without indexed text: 'teams/policy.md'", self.run_cli(*scan, expect_success=False))
+        self.assertFalse(self.output.exists())
+        self.write("teams/policy.md", "Run the fixture before editing a tool.\n")
+        scanned = self.run_cli(*scan)
+        snapshot = json.loads(Path(scanned["snapshot"]).read_text())
+        self.assertIn("teams/policy.md", {row["path"] for row in snapshot["review_sources"]})
+        self.assertEqual(snapshot["supplied"]["observations"][0]["status"], "unverified")
+
     def test_large_sources_are_discovered_and_verified_after_large_binary_files(self):
         artifact_size = 49 * 1024 * 1024
-        with (self.target / "artifact.bin").open("wb") as artifact:
+        with (self.target / "artifact.png").open("wb") as artifact:
+            artifact.write(b"\x89PNG\r\n\x1a\n")
             artifact.truncate(artifact_size)
         self.write("large.md", "# Reference\n" + "x" * (1024 * 1024) + "\n"
                    "## Instructions for coding agents\nRun the focused fixture.\n")
@@ -151,8 +172,8 @@ class AuditTest(unittest.TestCase):
         snapshot = self.prepare()
         inventory = snapshot["inventory"]
         records = {row["path"]: row for row in inventory["files"]}
-        self.assertEqual(records["artifact.bin"]["status"], "hashed")
-        self.assertNotIn("artifact.bin", snapshot["sources"]["project"])
+        self.assertEqual(records["artifact.png"]["status"], "hashed")
+        self.assertNotIn("artifact.png", snapshot["sources"]["project"])
         self.assertGreater(inventory["coverage"]["bytes_hashed"], artifact_size)
         self.assertEqual(inventory["coverage"]["status"], "screened")
         self.assertTrue(any(row["source"] == citation("large.md", 3, 4)
@@ -167,7 +188,7 @@ class AuditTest(unittest.TestCase):
                       self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
 
     def test_subdirectory_audit_requires_sibling_review_and_reports_dispositions(self):
-        self.write(".git/HEAD", "0" * 40)
+        self.git("init", "--quiet")
         self.write("apps/web/AGENTS.md", "Read the web build errors before changing routing.\n")
         self.write("packages/worker/AGENTS.md", "Run isolated checks before changing the worker.\n")
         self.write("packages/worker/prompts/system.txt", "Use the tenant named in the request context.\n")
@@ -194,18 +215,64 @@ class AuditTest(unittest.TestCase):
         sibling = next(row for row in review["source_review"] if row["path"] == "packages/worker/AGENTS.md")
         review["source_review"].remove(sibling)
         self.write_review(review)
-        self.assertIn("packages/worker/AGENTS.md", self.run_cli("render", self.output, expect_success=False))
+        progress = self.run_cli("render", self.output)
+        self.assertIn("packages/worker/AGENTS.md", Path(progress["progress"]).read_text())
+        self.assertEqual(progress["status"], "incomplete")
 
-        sibling.update(status="partial", basis="Found the right scope. The worker's checks need review.")
+        sibling.update(status="partial", ranges=[], basis="Found the right scope. The worker's checks need review.")
         review["source_review"].append(sibling)
         self.write_review(review)
-        report = self.run_cli("render", self.output)
+        progress = self.run_cli("render", self.output)
         self.assertEqual(snapshot["inventory"]["root"], str(self.target.resolve()))
-        self.assertIn("Project root: ", Path(report["report"]).read_text())
-        self.assertIn("Partly reviewed: 1", Path(report["report"]).read_text())
-        evidence = Path(report["evidence"]).read_text()
-        self.assertIn("| packages |", evidence)
-        self.assertIn("Partly reviewed. Found the right scope.", evidence)
+        self.assertIn("packages/worker/AGENTS.md · Partly reviewed", Path(progress["progress"]).read_text())
+        self.assertFalse((self.output / "report").exists())
+        self.assertIn("no completed audit report", self.run_cli("locate", self.target, "--audit", self.output,
+                                                                expect_success=False))
+
+    def test_other_skill_cannot_complete_with_a_skipped_long_reference_or_unclassified_file(self):
+        self.write("skills/check/SKILL.md", "# Verify something\nRead the [review instructions](references/guide.md).\n")
+        self.write("skills/check/references/guide.md", "Read the workflow.\n" * 302)
+        self.write("helpers/context.txt", "Example project content.\n")
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        guide = next(row for row in review["source_review"] if row["path"] == "skills/check/references/guide.md")
+        guide.update(status="partial", ranges=[[1, 300], [302, 302]])
+        records = review["coverage"]["files"]
+        hidden = next(row for row in records if row["path"] == "helpers/context.txt")
+        records.remove(hidden)
+        self.write_review(review)
+        result = self.run_cli("render", self.output)
+        progress = Path(result["progress"]).read_text()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertNotIn("report", result)
+        self.assertNotIn("evaluation_plan", result)
+        self.assertIn("skills/check/references/guide.md · Partly reviewed", progress)
+        self.assertIn("helpers/context.txt · 0 of 1 lines", progress)
+
+        guide["status"] = "reviewed"
+        self.write_review(review)
+        self.assertIn("requires full source coverage", self.run_cli("render", self.output, expect_success=False))
+        guide["ranges"].insert(1, [301, 301])
+        records.append(hidden)
+        self.write_review(review)
+        complete = self.run_cli("render", self.output)
+        self.assertEqual(complete["status"], "complete")
+        self.assertIn("Status: complete for", Path(complete["report"]).read_text())
+        self.assertEqual(self.run_cli("locate", self.target, "--audit", self.output)["status"], "found")
+
+    def test_full_instruction_review_does_not_replace_project_screening(self):
+        self.write("long.py", "# helper\n" * 402)
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        long_file = next(row for row in review["coverage"]["files"] if row["path"] == "long.py")
+        long_file["ranges"] = [[1, 100], [102, 402]]
+        self.write_review(review)
+        result = self.run_cli("render", self.output)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("long.py · 401 of 402 lines", Path(result["progress"]).read_text())
+        long_file["ranges"] = [[1, 101], [101, 402]]
+        self.write_review(review)
+        self.assertIn("overlapping", self.run_cli("render", self.output, expect_success=False))
 
     def test_parenthetical_prose_policy_marker_applies_to_its_section(self):
         self.write("AGENTS.md", "# Prose Policy for Agent-Facing Instructions\n\n(Preserve this policy as prose.)\n\n"
@@ -239,9 +306,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(located["status"], "found")
         self.assertEqual(located["report"], rendered["report"])
         self.assertEqual(located["review"], str(self.output / "report/review.json"))
-        self.assertEqual(
-            self.run_cli("locate", self.target, "--audit", rendered["report"]), located
-        )
+        self.assertEqual(self.run_cli("locate", self.target, "--audit", rendered["report"]), located)
         other = self.scratch / "other"
         other.mkdir()
         self.assertIn("does not cover this project root",
@@ -252,6 +317,87 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Audit evidence has changed: 'app.py'",
                       self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
         self.assertEqual(self.run_cli("locate", self.target, *search)["status"], "missing")
+
+    def test_locate_rejects_new_instruction_paths_and_changed_screened_files(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [])
+        self.run_cli("render", self.output)
+        self.write("nested/AGENTS.override.md", "Use the nested tests.\n")
+        audit = ("locate", self.target, "--audit", self.output)
+        self.assertIn("added: 'nested/AGENTS.override.md'", self.run_cli(*audit, expect_success=False))
+        (self.target / "nested/AGENTS.override.md").unlink()
+        self.write("prompt.md", "This previously screened file now supplies internal guidance.\n")
+        self.assertIn("changed: 'prompt.md'", self.run_cli(*audit, expect_success=False))
+
+    def test_locate_rejects_a_report_that_does_not_match_the_review(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [])
+        result = self.run_cli("render", self.output)
+        Path(result["report"]).write_text("# Different findings\n", encoding="utf-8")
+        self.assertIn("REPORT.md does not match its review", self.run_cli("locate", self.target, "--audit", self.output,
+                                                                        expect_success=False))
+
+    def test_hard_discovery_gap_blocks_completion_and_cannot_be_waived(self):
+        self.git("init", "--quiet")
+        self.write("nested/AGENTS.md", "Review nested work.\n")
+        self.git("add", "nested/AGENTS.md")
+        (self.target / "nested/AGENTS.md").unlink()
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        number = next(number for number, gap in enumerate(snapshot["inventory"]["gaps"], 1)
+                      if gap["path"] == "nested/AGENTS.md" and gap["blocking"])
+        progress = self.run_cli("render", self.output)
+        self.assertEqual(progress["status"], "incomplete")
+        self.assertIn("requires a new snapshot", Path(progress["progress"]).read_text())
+        review["coverage"]["gaps"].append({"gap": number, "status": "out_of_scope", "basis": "Skip the unreadable rule.",
+                                          "evidence": [citation("AGENTS.md", 2)]})
+        self.write_review(review)
+        self.assertIn("can only be resolved in a new snapshot", self.run_cli("render", self.output, expect_success=False))
+
+    def test_manual_exclusion_requires_screened_evidence(self):
+        (self.target / "backup.blob").write_bytes(b"\x00\xff")
+        self.write("README.md", "`backup.blob` is an output fixture for the export format tests.\n")
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        number = next(number for number, gap in enumerate(snapshot["inventory"]["gaps"], 1)
+                      if gap["path"] == "backup.blob")
+        disposition = {"gap": number, "status": "out_of_scope", "basis": "The maintained README identifies the binary as an export fixture."}
+        review["coverage"]["gaps"].append(disposition)
+        self.write_review(review)
+        self.assertIn("requires a project source citation", self.run_cli("render", self.output, expect_success=False))
+        disposition["evidence"] = [citation("README.md", 1)]
+        records = review["coverage"]["files"]
+        cited = next(row for row in records if row["path"] == "README.md")
+        records.remove(cited)
+        self.write_review(review)
+        progress = self.run_cli("render", self.output)
+        self.assertIn("cites a project source without full screening", Path(progress["progress"]).read_text())
+        records.append(cited)
+        self.write_review(review)
+        result = self.run_cli("render", self.output)
+        self.assertEqual(result["status"], "complete")
+        self.assertIn(disposition["basis"], Path(result["evidence"]).read_text())
+
+    def test_an_import_line_cannot_stand_in_for_missing_instructions(self):
+        self.write("CLAUDE.md", "@reference/team-policy.md\n")
+        self.write("skills/check/SKILL.md", "Read the [check instructions](references/check.md).\n")
+        snapshot = self.prepare()
+        review = self.save_review(snapshot, [])
+        gaps = {entry["target"]: (number, entry) for number, entry in enumerate(snapshot["inventory"]["gaps"], 1)
+                if "target" in entry}
+        for target in ("reference/team-policy.md", "skills/check/references/check.md"):
+            with self.subTest(target=target):
+                number, gap = gaps[target]
+                review["coverage"]["gaps"] = [{"gap": number, "status": "resolved", "basis": "Read the link line.",
+                                               "evidence": [gap["source"]]}]
+                self.write_review(review)
+                self.assertIn("can only be resolved in a new snapshot", self.run_cli("render", self.output,
+                                                                                    expect_success=False))
+        review["coverage"]["gaps"] = []
+        self.write_review(review)
+        result = self.run_cli("render", self.output)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertFalse((self.output / "report").exists())
 
     def test_locate_distinguishes_duplicate_workspaces_from_conflicting_reviews(self):
         snapshot = self.prepare()
@@ -266,10 +412,16 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(result["status"], "found")
 
         review["coverage_notes"] = ["Reviewed using a different interpretation of the scope."]
-        (duplicate / "report/review.json").write_text(json.dumps(review), encoding="utf-8")
+        amended = self.scratch / "amended"
+        amended.mkdir()
+        (amended / "snapshot.json").write_bytes((self.output / "snapshot.json").read_bytes())
+        (amended / "review.json").write_text(json.dumps(review), encoding="utf-8")
+        self.run_cli("render", amended)
         result = self.run_cli("locate", self.target, "--search-directory", self.scratch)
         self.assertEqual(result["status"], "ambiguous")
-        self.assertCountEqual(result["workspaces"], [str(self.output), str(duplicate)])
+        # Identical review copies coalesce into one result.
+        self.assertIn(str(amended), result["workspaces"])
+        self.assertEqual(len(set(result["workspaces"]) & {str(self.output), str(duplicate)}), 1)
 
     def test_fix_distribution_copies_the_protected_policy_verbatim(self):
         repository = HELPER.parents[3]
@@ -364,6 +516,15 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Rescan the target",
                       self.run_cli("locate", self.target, "--audit", self.output, expect_success=False))
         self.assertEqual(self.run_cli("locate", self.target, "--search-directory", self.scratch)["status"], "missing")
+
+    def test_codebase_only_audit_without_completion_records_requires_a_new_scan(self):
+        snapshot = self.prepare()
+        self.save_review(snapshot, [])
+        self.run_cli("render", self.output)
+        snapshot["schema"] = 2
+        (self.output / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        self.assertIn("Rescan the target", self.run_cli("locate", self.target, "--audit", self.output,
+                                                       expect_success=False))
 
 
 if __name__ == "__main__":

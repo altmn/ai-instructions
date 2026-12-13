@@ -186,12 +186,16 @@ def import_evidence(paths: list[Path], index: dict) -> tuple[dict, dict[str, str
                 source = object_value(entry["source"], "request instruction source")
                 if source.get("origin", "project") != "project":
                     raise AuditError("Use the reference and revision to link a request to a supplied export.")
+                path = source.get("path")
+                if not isinstance(path, str) or path not in index["project"]:
+                    raise AuditError(f"A supplied request names a repository source without indexed text: {path!r}.")
                 try:
                     result["source"] = locator(source, index, "request instruction source")
                 except AuditError:
-                    result["reason"] = "The supplied source or line range is unavailable in this snapshot."
+                    result["source_path"] = path
+                    result["reason"] = "The supplied line range is unavailable in this snapshot."
                 else:
-                    if index["project"][source["path"]]["sha256"] != digest:
+                    if index["project"][path]["sha256"] != digest:
                         result["reason"] = "The supplied digest differs from the current source digest."
             else:
                 key = (identifier(entry.get("reference"), "reference"), identifier(entry.get("revision"), "revision"))

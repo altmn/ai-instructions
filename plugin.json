@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-instructions",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Audit and improve internal instructions for agents working on a codebase.",
   "author": {
     "name": "Alex Allen",
@@ -41,7 +41,7 @@
       },
       "publication": {
         "countries": [],
-        "release_notes": "Focuses audits on internal coding-agent guidance and strengthens coverage, verification evidence, and evaluation plans."
+        "release_notes": "Requires full recorded coverage before completing an audit, checks reports against the current project before fixes, and uses subagents when available and permitted. Start a fresh audit with this version."
       }
     }
   }

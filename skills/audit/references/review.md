@@ -2,8 +2,13 @@
 
 ## Account for the project
 
-- Use `inventory.coverage.areas` in `snapshot.json` to check the places where codebase guidance or enforcement can live. Follow links across areas and record relevant skipped paths, unavailable loaders, and unresolved scope. Add overlooked sources to the snapshot before citing them.
-- Record a disposition for each `review_sources` entry and each additional source with a claim finding. Use `reviewed` after assessing all relevant passages, `partial` when some remain, `out_of_scope` when no internal coding-agent instruction role is established, and `unreviewed` when assessment was unavailable. Give the evidence or reason for the disposition. Cite disposition totals for assessed sources and inventory totals for file indexing.
+1. Use `snapshot.sources.project`, `inventory.coverage.areas`, and `inventory.gaps` to plan the complete scope. Read every indexed project text file through its last line, including files with zero discovery signals. Trace guidance to linked sources, loaders, and enforcement. Add overlooked sources to the snapshot before citing them. Use bounded batches to manage context. Carry every path and line forward until reviewed, without sampling, truncating long sources, or dropping files based on size or apparent relevance.
+2. When subagents are available and permitted, assign independent batches proactively. Assign each path or contiguous line range to one reviewer and limit concurrent batches to the available slots. Give each reviewer the snapshot ID, explicit boundaries, and required output. Reviewers read their assigned sources in full, follow links across batches, and return completed ranges, scope dispositions, evidence with line references, verification results, and blockers. When delegation is unavailable, run the same batches serially.
+3. The coordinator waits for assigned reviews and verification, reconciles ranges and cross-references with the snapshot, verifies cited excerpts and conclusions, and fills uncovered work. Resolve discovery gaps with evidence or record the blockers. Count indexed files, fully screened text sources, and assessed instruction sources from their respective records.
+
+Scope screening reads a full text file to determine where internal coding-agent guidance or its enforcement may live. Claim review assesses the guidance found there against the evidence. Record a source review for each discovery candidate, each additional instruction source, and each supplied export. Use `reviewed` for a fully assessed source, `out_of_scope` when full screening found no in-scope instruction role, `partial` for unfinished ranges, and `unreviewed` for a source still awaiting assessment.
+
+When auditing, creating, or changing a skill, cover its full in-scope workflow, including entry points, references, and relevant implementation and tests. Apply this whole-scope and delegation protocol to skills that perform comparable reviews or changes. Verify through their normal entry points that incomplete coverage or input cannot produce a completed result.
 
 ## Establish what each source governs
 
@@ -30,16 +35,32 @@ Map every recommendation selected for comparison to a task that exercises its pr
 
 ## Review format
 
-Use the snapshot ID printed by `scan`. All citations use a source path and a one-based inclusive line range. Use `"origin": "export"` for citations into a supplied export. The following example shows the shape. Replace examples with sources and findings from the current snapshot.
+Use the snapshot ID printed by `scan` and review schema 2. All citations and ranges use one-based inclusive line numbers. Use `"origin": "export"` for citations into a supplied export.
+
+- `coverage.files` contains one entry per project text source, with contiguous `ranges` covering every line for a complete audit. Use `[]` for a zero-line source. Each `source_review` entry with status `reviewed` or `out_of_scope` likewise covers the whole source. Record only ranges actually read. Use `[]` for an unreviewed source.
+- `coverage.gaps` uses one-based `gap` indices into `snapshot.inventory.gaps`. For each gap that needs review supply `{ "gap": 1, "status": "blocked", "basis": "The repository loader is unavailable.", "evidence": [] }`, with the actual index and basis. Use `resolved` with a citation to the affected project source or its discovery source. Use `out_of_scope` with a screened project citation establishing the exclusion, or `blocked` when coverage remains unavailable. Explicit discovery blockers require a new snapshot after the cause is resolved.
+- `render` returns `status: complete` when coverage validates and writes `REPORT.md`. For incomplete coverage it returns `status: incomplete`, a `progress` path to `INCOMPLETE.md`, and a `review` path to the saved review. Use the outstanding paths, ranges, and gap blockers to resume. `locate` validates the published audit artifacts and checks the current project inputs. A complete audit may still document a blocked or unrun evaluation.
+
+Replace the example sources and findings with records from the current snapshot. This example assumes the scanner recorded no gaps requiring disposition.
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "snapshot_id": "<snapshot ID>",
   "coverage_notes": ["Reviewed the repository's coding-agent entry points and the tests that check their presence."],
+  "coverage": {
+    "files": [
+      {"path": "AGENTS.md", "ranges": [[1, 4]]},
+      {"path": "CLAUDE.md", "ranges": [[1, 1]]},
+      {"path": "tests/test_root_policy.py", "ranges": [[1, 30]]}
+    ],
+    "gaps": []
+  },
   "source_review": [
-    {"path": "CLAUDE.md", "surface": "development", "status": "reviewed", "basis": "Checked the guidance reference and followed it to AGENTS.md."},
-    {"path": "AGENTS.md", "surface": "development", "status": "reviewed", "basis": "Assessed the package test instructions."}
+    {"path": "CLAUDE.md", "surface": "development", "status": "reviewed", "ranges": [[1, 1]],
+     "basis": "Checked the guidance reference and followed it to AGENTS.md."},
+    {"path": "AGENTS.md", "surface": "development", "status": "reviewed", "ranges": [[1, 4]],
+     "basis": "Assessed the package test instructions."}
   ],
   "verification_runs": [
     {"name": "Root policy checks", "command": "python3 -m unittest tests.test_root_policy",

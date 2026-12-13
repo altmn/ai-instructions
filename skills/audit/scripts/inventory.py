@@ -17,18 +17,17 @@ import re
 import stat
 import subprocess
 import sys
+from urllib.parse import unquote
 
 
 MAX_ENTRIES = 16_000
-MAX_IMPORTS = 512
-MAX_AGENT_SECTIONS = 256
-MAX_SKILL_LINKS = 512
 READ_CHUNK_BYTES = 256 * 1024
 
 MARKETPLACES = (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json")
 IDE_DIRS = {".github", ".cursor", ".claude", ".windsurf"}
+VCS_METADATA = {".git", ".hg", ".svn"}
 DEPENDENCIES = {
-    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+    ".venv", "venv", "node_modules", "__pycache__",
     ".next", ".nuxt", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
 }
 GENERATED = {"build", "dist", "target"}
@@ -38,11 +37,13 @@ PRIVATE_NAMES = {
     "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml",
 }
 PRIVATE_SUFFIXES = {".p12", ".pfx", ".key", ".pem", ".keystore"}
-TEXT_SUFFIXES = {
-    ".c", ".cc", ".cpp", ".cs", ".go", ".java", ".js", ".json", ".jsx", ".md",
-    ".mdc", ".mdx", ".php", ".py", ".rb", ".rs", ".sh", ".toml", ".ts",
-    ".tsx", ".txt", ".yaml", ".yml",
-}
+AMBIGUOUS_PRIVATE_NAMES = {"secrets", "credentials"}
+IMAGE_SIGNATURES = {".png": (b"\x89PNG\r\n\x1a\n",), ".gif": (b"GIF87a", b"GIF89a"),
+                    ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",)}
+LFS_POINTER = re.compile(
+    r"version https://git-lfs.github.com/spec/v1\r?\n(?:ext-[^\r\n]+\r?\n)*"
+    r"oid sha256:[0-9a-f]{64}\r?\nsize [0-9]+(?:\r?\n)?\Z"
+)
 FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
 COMMENT_OR_CODE = re.compile(r"<!--.*?-->|(\x60+)[^\x60]*\1")
 CLAUDE_IMPORT = re.compile(r"(?<![\w/@])@((?:\\ |[\w./~+\-])+)")
@@ -161,14 +162,17 @@ def read_member(root: Path, relative: Path, limit: int) -> bytes:
     return b"".join(member_chunks(root, relative, limit=limit))
 
 
-def hash_and_decode_member(root: Path, relative: Path) -> tuple[int, str, str | None]:
+def hash_and_decode_member(root: Path, relative: Path) -> tuple[int, str, str | None, bytes]:
     digest = sha256()
     size = 0
     decoder = getincrementaldecoder("utf-8")()
     text_chunks: list[str] | None = []
+    prefix = b""
     for chunk in member_chunks(root, relative):
         digest.update(chunk)
         size += len(chunk)
+        if len(prefix) < 12:
+            prefix += chunk[:12 - len(prefix)]
         if text_chunks is None:
             continue
         if b"\x00" in chunk:
@@ -187,21 +191,42 @@ def hash_and_decode_member(root: Path, relative: Path) -> tuple[int, str, str | 
             pass
         else:
             text = "".join(text_chunks).removeprefix("\ufeff")
-    return size, digest.hexdigest(), text
+    return size, digest.hexdigest(), text, prefix
+
+
+def private_path(path: Path) -> bool:
+    return any(name in PRIVATE_NAMES or name.startswith(".env.") or Path(name).suffix in PRIVATE_SUFFIXES
+               for name in (part.lower() for part in path.parts))
 
 
 def excluded(path: Path, *, allow_generated: bool) -> str | None:
     if not path.is_absolute() and path.is_relative_to(PROJECT_REPORTS):
         return "Local instruction audit and fix artifacts excluded."
-    for name in path.parts:
-        lower = name.lower()
-        if lower in PRIVATE_NAMES or lower.startswith(".env.") or Path(lower).suffix in PRIVATE_SUFFIXES:
-            return "Sensitive path excluded."
-        if lower in DEPENDENCIES:
-            return "Version-control, dependency or cache directory excluded."
-    if not allow_generated and path.name in GENERATED:
-        return "Generated output directory excluded. Select an explicit path if it contains project source."
+    names = {part.lower() for part in path.parts}
+    if names & VCS_METADATA:
+        return "Version-control metadata excluded."
+    if private_path(path):
+        return "Sensitive path excluded."
+    if not allow_generated and names & (GENERATED | DEPENDENCIES):
+        return "Conventional output, dependency, or cache directory excluded. Select it explicitly to include project sources."
     return None
+
+
+def known_instruction_path(path: Path) -> bool:
+    name = path.name
+    if name in {"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md", "GEMINI.md", "SKILL.md",
+                ".cursorrules", ".windsurfrules"}:
+        return True
+    parts = path.parts
+    convention = set(zip(parts, parts[1:]))
+    if name.endswith((".md", ".mdc")) and convention & {
+        (".claude", "rules"), (".cursor", "rules"), (".windsurf", "rules"),
+        (".github", "prompts"), (".claude", "commands"), (".cursor", "commands"),
+    }:
+        return True
+    return ((name.endswith(".instructions.md") and (".github", "instructions") in convention)
+            or parts[-2:] == (".github", "copilot-instructions.md")
+            or path.as_posix() in (*MARKETPLACES, ".codex-plugin/plugin.json", ".claude-plugin/plugin.json", "plugin.json"))
 
 
 def locator(path: str, end: int, start: int = 1) -> dict:
@@ -209,19 +234,20 @@ def locator(path: str, end: int, start: int = 1) -> dict:
 
 
 class Inventory:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, report_workspace: Path | None, gitlinks: set[str]):
         self.root = root
+        self.report_workspace = report_workspace
+        self.gitlinks = gitlinks
         self.files: dict[str, dict] = {}
         self.sources: dict[str, str] = {}
         self.gaps: list[dict] = []
         self.probed: set[Path] = set()
         self.seen_dirs: set[Path] = set()
+        self.enumerated_dirs: set[Path] = set()
         self.area_roots: set[str] = set()
         self.bytes_hashed = 0
         self.entries = 0
         self.limit_reached = False
-        self.imports = 0
-        self.skill_links = 0
         self.checked_for_nested_git: dict[Path, bool] = {}
         self.descriptors: dict[str, dict] = {}
 
@@ -229,10 +255,21 @@ class Inventory:
         path = relative.as_posix() if isinstance(relative, Path) else relative
         self.gaps.append({"path": path, "reason": reason, **details})
 
+    def exclude(self, relative: Path, *, explicit: bool) -> tuple[str, dict] | None:
+        if self.report_workspace is not None and relative.is_relative_to(self.report_workspace):
+            return "This audit's report workspace excluded.", {"intentional": True, "scope_exclusion": True}
+        reason = excluded(relative, allow_generated=explicit)
+        if reason is None:
+            return None
+        names = {part.lower() for part in relative.parts}
+        objective = (relative.is_relative_to(PROJECT_REPORTS) or bool(names & VCS_METADATA)
+                     or (private_path(relative) and not names & AMBIGUOUS_PRIVATE_NAMES))
+        return reason, {"intentional": True, "scope_exclusion": objective}
+
     def charge(self, relative: Path) -> bool:
         if self.entries >= MAX_ENTRIES:
             if not self.limit_reached:
-                self.gap(relative, "Inventory entry budget reached. Remaining paths were not screened.")
+                self.gap(relative, "Inventory entry budget reached. Remaining paths were not screened.", blocking=True)
             self.limit_reached = True
             return False
         self.entries += 1
@@ -243,38 +280,54 @@ class Inventory:
         if relative in self.probed or not self.charge(relative):
             return
         self.probed.add(relative)
-        if reason := excluded(relative, allow_generated=True):
-            self.record(relative, None, "excluded", reason, intentional=True)
+        if exclusion := self.exclude(relative, explicit=True):
+            reason, details = exclusion
+            self.record(relative, None, "excluded", reason, **details)
+            return
+        if key in self.gitlinks:
+            self.gap(relative, "Git submodule excluded. Audit it as a separate target.",
+                     intentional=True, scope_exclusion=True)
             return
         try:
             info = member_info(self.root, relative)
         except FileNotFoundError:
             if required:
-                self.gap(relative, "The referenced source is missing.")
+                self.gap(relative, "The enumerated or explicitly requested file is missing.", blocking=True)
             return
         except OSError:
-            self.record(relative, None, "unreadable", "The source could not be inspected within the repository.")
+            self.record(relative, None, "unreadable", "The source could not be inspected within the repository.",
+                        blocking=True)
             return
         if linked(info):
-            self.record(relative, None, "excluded", "Symbolic link or reparse point excluded.")
+            self.record(relative, None, "excluded", "Symbolic link or reparse point excluded.",
+                        blocking=known_instruction_path(relative))
             return
         if not stat.S_ISREG(info.st_mode):
-            self.record(relative, None, "excluded", "Expected a regular file.")
+            self.record(relative, None, "excluded", "Expected a regular file.", blocking=known_instruction_path(relative))
             return
         try:
-            size, digest, text = hash_and_decode_member(self.root, relative)
+            size, digest, text, prefix = hash_and_decode_member(self.root, relative)
         except RuntimeError:
-            self.record(relative, info.st_size, "changed", "The file changed while being inspected.")
+            self.record(relative, info.st_size, "changed", "The file changed while being inspected.", blocking=True)
         except OSError:
-            self.record(relative, info.st_size, "unreadable", "The file could not be read.")
+            self.record(relative, info.st_size, "unreadable", "The file could not be read.", blocking=True)
         else:
             self.bytes_hashed += size
             record = {"path": key, "bytes": size, "sha256": digest, "status": "hashed"}
-            if text is not None:
+            if text is not None and LFS_POINTER.fullmatch(text):
+                record["content_kind"] = "lfs_pointer"
+                self.gap(relative, "Git LFS placeholder found. The working tree does not contain the underlying file.",
+                         blocking=known_instruction_path(relative))
+            elif text is not None:
                 record["line_count"] = len(text.splitlines())
                 self.sources[key] = text
-            elif relative.suffix.lower() in TEXT_SUFFIXES:
-                self.gap(relative, "File was inventoried as bytes. Text review requires a UTF-8 copy.")
+            elif prefix.startswith(IMAGE_SIGNATURES.get(relative.suffix.lower(), ())) or (
+                relative.suffix.lower() == ".webp" and prefix.startswith(b"RIFF") and prefix[8:] == b"WEBP"
+            ):
+                record["content_kind"] = "image"
+            else:
+                self.gap(relative, "File was inventoried as bytes. Establish its role or obtain readable text.",
+                         blocking=known_instruction_path(relative))
             self.files[key] = record
 
     def record(self, relative: Path, size: int | None, status: str, reason: str, **details) -> None:
@@ -290,7 +343,8 @@ class Inventory:
                 child = relative / entry.name
                 if child not in self.seen_dirs and child not in self.probed:
                     if capacity <= 0:
-                        self.gap(relative, "Directory enumeration reached the inventory entry budget.")
+                        self.gap(relative, "Directory enumeration reached the inventory entry budget.", blocking=True)
+                        self.limit_reached = True
                         break
                     capacity -= 1
                 try:
@@ -307,27 +361,35 @@ class Inventory:
         self.seen_dirs.add(start)
         while pending:
             relative = pending.popleft()
-            if reason := excluded(relative, allow_generated=explicit):
-                self.gap(relative, reason, intentional=True)
+            if relative.as_posix() in self.gitlinks:
+                self.gap(relative, "Git submodule excluded. Audit it as a separate target.",
+                         intentional=True, scope_exclusion=True)
+                continue
+            if exclusion := self.exclude(relative, explicit=explicit):
+                reason, details = exclusion
+                self.gap(relative, reason, **details)
                 continue
             if self.in_nested_git(relative):
-                self.gap(relative, "Nested Git checkout excluded. Audit it as a separate target.")
+                self.gap(relative, "Nested Git checkout excluded. Audit it as a separate target.",
+                         intentional=True, scope_exclusion=True)
                 continue
             try:
                 children = self.children(relative)
             except FileNotFoundError:
-                self.gap(relative, "Directory disappeared while being inventoried.")
+                self.gap(relative, "Directory disappeared while being inventoried.", blocking=True)
                 continue
             except OSError:
-                self.gap(relative, "Directory could not be inspected within the repository.")
+                self.gap(relative, "Directory could not be inspected within the repository.", blocking=True)
                 continue
+            self.enumerated_dirs.add(relative)
             for name, info in children:
                 child = relative / name
                 if info is None:
                     if child in self.probed or child in self.seen_dirs:
-                        self.gap(child, "The entry could not be inspected again after a previous check.")
+                        self.gap(child, "The entry could not be inspected again after a previous check.", blocking=True)
                     elif self.charge(child):
-                        self.record(child, None, "unreadable", "The entry disappeared or could not be inspected.")
+                        self.record(child, None, "unreadable", "The entry disappeared or could not be inspected.",
+                                    blocking=True)
                 elif stat.S_ISDIR(info.st_mode) and not linked(info):
                     if relative == Path("."):
                         self.area_roots.add(name)
@@ -335,14 +397,15 @@ class Inventory:
                         self.seen_dirs.add(child)
                         pending.append(child)
                 else:
-                    self.file(child)
+                    self.file(child, required=True)
 
     def extra(self, relative: Path) -> None:
-        if excluded(relative, allow_generated=True):
+        if self.exclude(relative, explicit=True):
             self.file(relative, required=True)
             return
         if self.in_nested_git(relative):
-            self.gap(relative, "Source is inside a nested Git checkout. Audit it as a separate target.")
+            self.gap(relative, "Source is inside a nested Git checkout. Audit it as a separate target.",
+                     intentional=True, scope_exclusion=True)
             return
         try:
             info = member_info(self.root, relative)
@@ -358,13 +421,22 @@ class Inventory:
         for directory in (relative, *relative.parents):
             if directory == Path("."):
                 break
+            if directory.as_posix() in self.gitlinks:
+                return True
             if directory not in self.checked_for_nested_git:
+                marker = directory / ".git"
                 try:
-                    member_info(self.root, directory / ".git")
-                except OSError:
-                    self.checked_for_nested_git[directory] = False
-                else:
-                    self.checked_for_nested_git[directory] = True
+                    info = member_info(self.root, marker)
+                    if stat.S_ISDIR(info.st_mode) and not linked(info):
+                        head = member_info(self.root, marker / "HEAD")
+                        nested = stat.S_ISREG(head.st_mode) and not linked(head)
+                    elif stat.S_ISREG(info.st_mode) and not linked(info):
+                        nested = read_member(self.root, marker, 4096).startswith(b"gitdir: ")
+                    else:
+                        nested = False
+                except (OSError, OverflowError, RuntimeError):
+                    nested = False
+                self.checked_for_nested_git[directory] = nested
             if self.checked_for_nested_git[directory]:
                 return True
         return False
@@ -419,7 +491,7 @@ def git_root(directory: Path) -> Path | None:
     return None
 
 
-def git_output(root: Path, *arguments: str) -> bytes | None:
+def git_output(root: Path, *arguments: str, stdin: bytes | None = None) -> bytes | None:
     """Read local Git facts with index refresh and fsmonitor disabled."""
     command = ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
     redirects = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"}
@@ -427,34 +499,80 @@ def git_output(root: Path, *arguments: str) -> bytes | None:
     try:
         if linked((root / ".git").lstat()):
             return None
-        result = subprocess.run([*command, *arguments], env=environment, stdout=subprocess.PIPE,
+        result = subprocess.run([*command, *arguments], env=environment, input=stdin, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout if result.returncode == 0 else None
 
 
-def git_index_coverage(inventory: Inventory) -> dict | None:
-    data = git_output(inventory.root, "ls-files", "--cached", "-z")
+def git_index_paths(root: Path) -> tuple[set[str], set[str]] | None:
+    data = git_output(root, "ls-files", "--stage", "-z")
     if data is None:
         return None
+    tracked = set()
+    gitlinks = set()
+    ordinary = set()
+    for entry in filter(None, data.split(b"\0")):
+        metadata, separator, path = entry.partition(b"\t")
+        if not separator or not path:
+            return None
+        path = os.fsdecode(path)
+        tracked.add(path)
+        if metadata.startswith(b"160000 "):
+            gitlinks.add(path)
+        else:
+            ordinary.add(path)
+    return tracked, gitlinks - ordinary
 
-    tracked = {os.fsdecode(path) for path in data.split(b"\0") if path}
+
+def git_index_coverage(inventory: Inventory, tracked: set[str]) -> dict:
     indexed = tracked.intersection(inventory.files)
     missing = tracked.difference(indexed)
     for path in indexed:
         inventory.files[path]["tracked"] = True
 
-    affected_paths = tracked | {parent.as_posix() for path in tracked for parent in Path(path).parents}
+    ordinary = tracked - inventory.gitlinks
+    ordinary_paths = ordinary | {parent.as_posix() for path in ordinary for parent in Path(path).parents}
+    affected_paths = ordinary_paths | inventory.gitlinks | {
+        parent.as_posix() for path in inventory.gitlinks for parent in Path(path).parents
+    }
     covered_gaps = set()
+    possible_ignored_exclusions = []
     for gap in inventory.gaps:
         if gap["path"] in affected_paths:
             gap["tracked"] = True
             covered_gaps.add(gap["path"])
+            if private_path(Path(gap["path"])):
+                gap["scope_exclusion"] = False
+            elif gap.get("scope_exclusion") and gap["path"] in ordinary_paths:
+                gap["scope_exclusion"] = False
+                gap["blocking"] = True
+                gap["reason"] += " This exclusion would hide ordinary paths tracked by the parent checkout."
+        elif (gap.get("intentional") and not gap.get("scope_exclusion")
+              and {part.lower() for part in Path(gap["path"]).parts} & DEPENDENCIES):
+            possible_ignored_exclusions.append(gap)
+    if possible_ignored_exclusions:
+        paths = b"\0".join(os.fsencode(gap["path"]) for gap in possible_ignored_exclusions) + b"\0"
+        entries = git_output(inventory.root, "check-ignore", "--stdin", "-z", stdin=paths)
+        ignored = {os.fsdecode(path) for path in (entries or b"").split(b"\0") if path}
+        for gap in possible_ignored_exclusions:
+            if gap["path"] in ignored:
+                gap["scope_exclusion"] = True
     if not inventory.limit_reached:
         for path in sorted(missing):
             if path not in covered_gaps and all(parent.as_posix() not in covered_gaps for parent in Path(path).parents):
-                inventory.gap(path, "Git tracks this path, but the inventory did not find a working-tree file.", tracked=True)
+                if path in inventory.gitlinks:
+                    inventory.gap(path, "Git submodule excluded. Audit it as a separate target.",
+                                  intentional=True, scope_exclusion=True, tracked=True)
+                else:
+                    inventory.gap(path, "Git tracks this path, but the inventory did not find a working-tree file.",
+                                  blocking=True, tracked=True)
+        hard_paths = {gap["path"] for gap in inventory.gaps if gap.get("blocking")}
+        for path in sorted(ordinary - inventory.sources.keys() - hard_paths):
+            if known_instruction_path(Path(path)):
+                inventory.gap(path, "Git tracks this instruction path without readable project text in the inventory. "
+                              "Restore the source or select it explicitly with --extra-path.", blocking=True, tracked=True)
 
     return {"files": len(tracked), "hashed": sum(bool(inventory.files[path]["sha256"]) for path in indexed),
             "utf8_files": len(tracked.intersection(inventory.sources)), "missing": len(missing)}
@@ -488,7 +606,7 @@ def frontmatter(text: str) -> dict[str, tuple[str, int, int]]:
     if not lines or lines[0] != "---":
         return {}
     try:
-        end = lines.index("---", 1, min(201, len(lines)))
+        end = lines.index("---", 1)
     except ValueError:
         return {}
     items = {}
@@ -559,7 +677,7 @@ def skill_rule(relative: Path, inventory: Inventory) -> tuple[str, str, dict | N
         plugins = inventory.descriptor(market).get("plugins")
         if not isinstance(plugins, list):
             continue
-        for plugin in plugins[:512]:
+        for plugin in plugins:
             source = plugin.get("source") if isinstance(plugin, dict) else None
             if isinstance(source, dict) and source.get("source") == "local":
                 source = source.get("path")
@@ -659,33 +777,43 @@ def skill_references(inventory: Inventory, path: str, text: str, scope: str) -> 
     for number, line in active_markdown(text):
         for label, destination in DOCUMENT_LINK.findall(line):
             leaf = destination.split("#", 1)[0]
-            if not INSTRUCTION_LABEL.search(label) or ":" in leaf or "?" in leaf:
-                continue
-            linked_path = Path(leaf)
-            if linked_path.is_absolute() or ".." in linked_path.parts:
-                continue
-            if linked_path.suffix.lower() not in {".md", ".mdc", ".mdx", ".txt"}:
+            if not leaf or not INSTRUCTION_LABEL.search(label) or ":" in leaf or "?" in leaf:
                 continue
             registrar = locator(path, number, number)
-            if inventory.skill_links >= MAX_SKILL_LINKS:
-                if inventory.skill_links == MAX_SKILL_LINKS:
-                    inventory.gap(path, "Skill instruction-link discovery reached its limit.", source=registrar)
-                    inventory.skill_links += 1
-                return
-            inventory.skill_links += 1
-            source = (folder / linked_path).as_posix()
-            if not inventory.sources.get(source, "").strip():
-                inventory.gap(path, "A skill links to instructions without readable text in the inventory.", source=registrar)
+            decoded = unquote(leaf)
+            if "\0" in decoded:
+                inventory.gap(path, "A skill instruction link contains an invalid path.", source=registrar)
+                continue
+            linked_path = Path(decoded)
+            if linked_path.is_absolute():
+                continue
+            try:
+                relative = relative_path(folder / linked_path, inventory.root)
+            except ValueError:
+                inventory.gap(path, "A skill instruction link leaves the repository.", source=registrar)
+                continue
+            source = relative.as_posix()
+            if not inventory.exclude(relative, explicit=True) and inventory.in_nested_git(relative):
+                inventory.gap(path, "A skill instruction link enters a separate Git checkout.",
+                              source=registrar, target=source)
+                continue
+            if relative in inventory.enumerated_dirs:
+                continue
+            inventory.file(relative)
+            if source not in inventory.sources:
+                inventory.gap(path, "A skill links to instructions without readable text in the inventory.",
+                              source=registrar, target=source, blocking=True)
+                continue
+            if not inventory.sources[source].strip():
                 continue
             yield {"source": inventory.whole_source(source), "kind": "skill_reference", "status": "candidate",
                    "scope": scope, "binding": registrar,
                    "reason": "The skill links to this document as guidance. Verify which sections instruct agents and when they load."}
 
 
-def document_sections(path: str, text: str, inventory: Inventory) -> Iterator[dict]:
+def document_sections(path: str, text: str) -> Iterator[dict]:
     lines = text.splitlines()
     open_sections = []
-    count = 0
     reason = "The heading identifies possible agent guidance. Verify the audience and instruction binding."
 
     def finding(start: int, end: int) -> dict:
@@ -700,52 +828,55 @@ def document_sections(path: str, text: str, inventory: Inventory) -> Iterator[di
             start, _ = open_sections.pop()
             yield finding(start, number - 1)
         if AGENT_HEADING.fullmatch(line):
-            if count < MAX_AGENT_SECTIONS:
-                open_sections.append((number, depth))
-            elif count == MAX_AGENT_SECTIONS:
-                inventory.gap(path, "Section discovery limit reached. Review the remaining document directly.")
-            count += 1
+            open_sections.append((number, depth))
     for start, _ in open_sections:
         yield finding(start, len(lines))
 
 
-def claude_imports(inventory: Inventory, path: str, scope: str, ancestors: tuple[str, ...]) -> Iterator[dict]:
-    for number, line in active_markdown(inventory.sources[path]):
-        for match in CLAUDE_IMPORT.finditer(line):
-            raw = match[1].replace("\\ ", " ").rstrip(".")
-            if not raw or ("/" not in raw and "." not in raw):
-                continue
-            registrar = locator(path, number, number)
-            if inventory.imports >= MAX_IMPORTS:
-                if inventory.imports == MAX_IMPORTS:
-                    inventory.gap(path, "Claude Code import discovery reached its limit.", source=registrar)
-                    inventory.imports += 1
-                return
-            inventory.imports += 1
-            source = Path(raw)
-            if source.is_absolute() or raw.startswith("~"):
-                inventory.gap(path, "An external Claude Code import is outside the audit scope.", source=registrar)
-                continue
-            try:
-                relative = relative_path(inventory.root / Path(path).parent / source, inventory.root)
-            except ValueError:
-                inventory.gap(path, "A Claude Code import leaves the repository.", source=registrar)
-                continue
-            imported = relative.as_posix()
-            if imported in (*ancestors, path) or len(ancestors) >= 4:
-                inventory.gap(path, "Claude Code import is cyclic or exceeds the import depth.", source=registrar)
-                continue
-            if inventory.in_nested_git(relative):
-                inventory.gap(path, "A Claude Code import enters a separate Git checkout.", source=registrar)
-                continue
-            inventory.file(relative, required=True)
-            if not inventory.sources.get(imported, "").strip():
-                inventory.gap(path, "A Claude Code import has no readable text in the selected inventory.", source=registrar)
-                continue
-            yield {"source": inventory.whole_source(imported), "kind": "claude_import", "status": "statically_bound",
-                   "scope": scope, "binding": registrar,
-                   "reason": "Claude Code import links this file to a project instruction source. Review individual sections."}
-            yield from claude_imports(inventory, imported, scope, (*ancestors, path))
+def claude_imports(inventory: Inventory, root_source: str, scope: str) -> Iterator[dict]:
+    pending = deque([(root_source, ())])
+    scheduled = {root_source}
+    while pending:
+        path, ancestors = pending.popleft()
+        for number, line in active_markdown(inventory.sources[path]):
+            for match in CLAUDE_IMPORT.finditer(line):
+                raw = match[1].replace("\\ ", " ").rstrip(".")
+                if not raw or ("/" not in raw and "." not in raw):
+                    continue
+                registrar = locator(path, number, number)
+                source = Path(raw)
+                if source.is_absolute() or raw.startswith("~"):
+                    inventory.gap(path, "An external Claude Code import is outside the audit scope.", source=registrar)
+                    continue
+                try:
+                    relative = relative_path(Path(path).parent / source, inventory.root)
+                except ValueError:
+                    inventory.gap(path, "A Claude Code import leaves the repository.", source=registrar)
+                    continue
+                imported = relative.as_posix()
+                chain = (*ancestors, path)
+                if imported in chain:
+                    inventory.gap(path, "Claude Code import is cyclic.",
+                                  source=registrar, target=imported)
+                    continue
+                if not inventory.exclude(relative, explicit=True) and inventory.in_nested_git(relative):
+                    inventory.gap(path, "A Claude Code import enters a separate Git checkout.",
+                                  source=registrar, target=imported)
+                    continue
+                inventory.file(relative)
+                if imported not in inventory.sources:
+                    inventory.gap(path, "A Claude Code import has no readable text in the selected inventory.",
+                                  source=registrar, target=imported, blocking=True)
+                    continue
+                if not inventory.sources[imported].strip():
+                    continue
+                yield {"source": inventory.whole_source(imported), "kind": "claude_import",
+                       "status": "candidate" if len(ancestors) >= 4 else "statically_bound",
+                       "scope": scope, "binding": registrar,
+                       "reason": "Claude Code import links this file to a project instruction source. Verify host depth and exposure."}
+                if imported not in scheduled:
+                    scheduled.add(imported)
+                    pending.append((imported, chain))
 
 
 def project_directory(target: Path, repository_root: Path | None) -> tuple[Path, Path, Path | None]:
@@ -771,12 +902,21 @@ def collect(
     *,
     extra_paths: Sequence[Path] = (),
     repository_root: Path | None = None,
+    report_workspace: Path | None = None,
 ) -> tuple[dict, dict[str, str]]:
     """Inventory the whole project containing the selected directory."""
     selected, root, nearest = project_directory(target, repository_root)
-    inventory = Inventory(root)
-    for extra in extra_paths:
-        inventory.extra(relative_path(Path(extra), root))
+    workspace = normalized(report_workspace) if report_workspace is not None else None
+    local_report = workspace.relative_to(root) if workspace is not None and workspace.is_relative_to(root) else None
+    if local_report == Path("."):
+        raise ValueError("The audit workspace cannot cover the project root.")
+    extras = sorted({relative_path(Path(extra), root) for extra in extra_paths})
+    index = git_index_paths(root) if nearest == root else None
+    inventory = Inventory(root, local_report, index[1] if index is not None else set())
+    if nearest == root and index is None:
+        inventory.gap(".", "The Git index could not be inspected. Tracked paths could not be reconciled.", blocking=True)
+    for extra in extras:
+        inventory.extra(extra)
     inventory.walk(Path("."))
 
     development = []
@@ -791,16 +931,14 @@ def collect(
         if rule:
             development.append(rule)
             if rule["kind"] == "claude_rule" and Path(path).name in {"CLAUDE.md", "CLAUDE.local.md"}:
-                development.extend(claude_imports(inventory, path, rule["scope"], ()))
+                development.extend(claude_imports(inventory, path, rule["scope"]))
             if rule["kind"] == "skill_entry":
                 development.extend(skill_references(inventory, path, text, rule["scope"]))
         elif path.lower().endswith((".md", ".mdc", ".mdx")):
-            development.extend(document_sections(path, text, inventory))
+            development.extend(document_sections(path, text))
     git = git_metadata(root, nearest)
-    if nearest == root:
-        tracked = git_index_coverage(inventory)
-        if tracked is not None:
-            git["tracked"] = tracked
+    if index is not None:
+        git["tracked"] = git_index_coverage(inventory, index[0])
     inventory.gaps.sort(key=lambda row: (row["path"], row["reason"]))
     development.sort(key=lambda row: (row["source"]["path"], row["source"]["start_line"], row["kind"]))
     return {
@@ -811,8 +949,10 @@ def collect(
         "coverage": {
             "scope": ".", "entries_screened": inventory.entries, "bytes_hashed": inventory.bytes_hashed,
             "utf8_files": len(inventory.sources), "limits": {"entries": MAX_ENTRIES},
-            "status": "partial" if any(not row.get("intentional") for row in inventory.gaps) else "screened",
+            "status": "partial" if any(not row.get("scope_exclusion") for row in inventory.gaps) else "screened",
             "basis": "Filesystem snapshot of the project root and its admitted contents.",
+            "extra_paths": [path.as_posix() for path in extras],
+            "report_workspace": local_report.as_posix() if local_report is not None else None,
             "areas": inventory.areas(),
             "git": git,
         },

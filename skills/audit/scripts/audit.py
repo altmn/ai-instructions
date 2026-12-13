@@ -7,23 +7,22 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
-import stat
 import sys
 import tempfile
+from uuid import uuid4
 
 # Isolated mode deliberately omits the script directory from Python's search path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from evidence import AuditError, decode_json, import_evidence, index_sources, load_json, write_json
 from inventory import (
-    collect, excluded, existing_directory, linked, member_chunks, member_info,
-    project_directory, read_member,
+    collect, existing_directory, member_chunks, project_directory, read_member,
 )
-from report import discover_review_sources, render_evaluation, render_evidence, render_report, validate_review
+from report import discover_review_sources, render_evaluation, render_evidence, render_progress, render_report, validate_review
 from storage import new_workspace, report_stores
 
 
-SNAPSHOT_SCHEMA = 2
+SNAPSHOT_SCHEMA = 3
 SNAPSHOT_LIMIT = 96 * 1024 * 1024
 REVIEW_LIMIT = 48 * 1024 * 1024
 
@@ -40,7 +39,7 @@ def output_directory(root: Path, output: Path | None, *, allow_tracked: bool):
         yield directory
     except BaseException:
         # The output directory was created by this invocation. Remove only our files.
-        for name in ("snapshot.json", "review.json", "REPORT.md", "EVIDENCE.md", "EVALUATION-PLAN.md"):
+        for name in ("snapshot.json", "review.json", "REPORT.md", "EVIDENCE.md", "EVALUATION-PLAN.md", "INCOMPLETE.md"):
             (directory / name).unlink(missing_ok=True)
         exports = directory / "exports"
         if exports.is_dir() and not exports.is_symlink():
@@ -57,15 +56,16 @@ def write_text(path: Path, content: str) -> None:
 
 
 def scan(args: argparse.Namespace) -> dict:
-    inventory, contents = collect(args.target, extra_paths=args.extra_path, repository_root=args.repository_root)
-    sources = index_sources(inventory, contents)
-    supplied, exports = import_evidence(args.evidence, sources)
-    snapshot = {"schema": SNAPSHOT_SCHEMA, "scope": "codebase", "inventory": inventory,
-                "sources": sources, "supplied": supplied}
-    snapshot["review_sources"] = discover_review_sources(snapshot)
-    snapshot["snapshot_id"] = snapshot_digest(snapshot)
-    root = Path(inventory["root"])
+    _, root, _ = project_directory(args.target, args.repository_root)
     with output_directory(root, args.output, allow_tracked=args.allow_tracked_output) as output:
+        inventory, contents = collect(args.target, extra_paths=args.extra_path, repository_root=args.repository_root,
+                                      report_workspace=output if output.is_relative_to(root) else None)
+        sources = index_sources(inventory, contents)
+        supplied, exports = import_evidence(args.evidence, sources)
+        snapshot = {"schema": SNAPSHOT_SCHEMA, "scope": "codebase", "inventory": inventory,
+                    "sources": sources, "supplied": supplied}
+        snapshot["review_sources"] = discover_review_sources(snapshot)
+        snapshot["snapshot_id"] = snapshot_digest(snapshot)
         if exports:
             (output / "exports").mkdir(mode=0o700)
         for path, content in exports.items():
@@ -86,11 +86,16 @@ def checked_snapshot(path: Path) -> dict:
 def validate_snapshot(snapshot: dict) -> dict:
     if (type(snapshot.get("schema")) is not int or snapshot["schema"] != SNAPSHOT_SCHEMA
             or snapshot.get("scope") != "codebase" or "runtime" in snapshot):
-        raise AuditError("Rescan the target with the current audit skill to create a codebase-scope snapshot.")
+        raise AuditError("Rescan the target with the current audit skill to create a completeness-aware codebase snapshot.")
     identifier = snapshot.pop("snapshot_id", None)
     if identifier != snapshot_digest(snapshot):
         raise AuditError("The snapshot identity does not match its contents. Rescan the target.")
     snapshot["snapshot_id"] = identifier
+    try:
+        if snapshot["review_sources"] != discover_review_sources(snapshot):
+            raise AuditError("The snapshot's instruction roster does not match discovery and supplied evidence.")
+    except (KeyError, TypeError) as error:
+        raise AuditError("The audit contains invalid snapshot fields.") from error
     return snapshot
 
 
@@ -100,13 +105,22 @@ def render(args: argparse.Namespace) -> dict:
     candidate = args.review or workspace / "review.json"
     review = validate_review(load_json(candidate, limit=REVIEW_LIMIT), snapshot)
     root = Path(snapshot["inventory"]["root"]).resolve()
-    verify_review_inputs(workspace, root, snapshot, review)
-    with output_directory(root, workspace / "report", allow_tracked=args.allow_tracked_output) as output:
-        write_text(output / "REPORT.md", render_report(snapshot, review))
-        write_text(output / "EVIDENCE.md", render_evidence(snapshot, review))
-        write_text(output / "EVALUATION-PLAN.md", render_evaluation(review["evaluation"]))
+    complete = review["coverage"]["complete"]
+    if complete:
+        verify_review_inputs(workspace, root, snapshot)
+        directory = workspace / "report"
+        documents = report_documents(snapshot, review)
+    else:
+        directory = workspace / f"progress-{uuid4().hex}"
+        documents = {"INCOMPLETE.md": render_progress(snapshot, review)}
+    with output_directory(root, directory, allow_tracked=args.allow_tracked_output) as output:
+        for name, content in documents.items():
+            write_text(output / name, content)
         write_json(output / "review.json", review)
-    return {"report": str(output / "REPORT.md"), "evidence": str(output / "EVIDENCE.md"),
+    if not complete:
+        return {"status": "incomplete", "progress": str(output / "INCOMPLETE.md"),
+                "review": str(output / "review.json"), "coverage": review["coverage"]["totals"]}
+    return {"status": "complete", "report": str(output / "REPORT.md"), "evidence": str(output / "EVIDENCE.md"),
             "evaluation_plan": str(output / "EVALUATION-PLAN.md"), "findings": len(review["findings"])}
 
 
@@ -114,26 +128,60 @@ def workspace_json(workspace: Path, relative: str, limit: int) -> dict:
     return decode_json(read_member(workspace, Path(relative), limit), relative, limit=limit)
 
 
-def verify_review_inputs(workspace: Path, root: Path, snapshot: dict, review: dict) -> None:
-    references = {(row["origin"], row["path"]) for row in review.get("source_review", [])}
-    for row in review["findings"]:
-        references.update((ref.get("origin", "project"), ref["path"])
-                          for ref in [row["instruction"], *row["evidence"]])
-    for origin, name in sorted(references):
-        relative = Path(name)
-        if relative.anchor or ".." in relative.parts or not relative.parts or excluded(relative, allow_generated=True):
-            raise AuditError(f"The audit contains an invalid evidence path: {name!r}.")
-        digest = hashlib.sha256()
-        try:
-            for chunk in member_chunks(root if origin == "project" else workspace, relative):
-                digest.update(chunk)
-        except (OSError, RuntimeError) as error:
-            raise AuditError(f"Audit evidence is unavailable: {name!r}.") from error
-        if digest.hexdigest() != snapshot["sources"][origin][name]["sha256"]:
-            raise AuditError(f"Audit evidence has changed: {name!r}.")
+def member_digest(root: Path, path: str) -> str:
+    relative = Path(path)
+    if relative.anchor or ".." in relative.parts or not relative.parts:
+        raise AuditError(f"The audit contains an invalid evidence path: {path!r}.")
+    digest = hashlib.sha256()
+    try:
+        for chunk in member_chunks(root, relative):
+            digest.update(chunk)
+    except (OSError, RuntimeError) as error:
+        raise AuditError(f"Audit evidence is unavailable: {path!r}.") from error
+    return digest.hexdigest()
 
 
-def completed_audit(candidate: Path, root: Path) -> tuple[dict, tuple[str, str]]:
+def verify_review_inputs(workspace: Path, root: Path, snapshot: dict, cache: dict | None = None) -> None:
+    original = snapshot["inventory"]
+    coverage = original["coverage"]
+    extras = tuple(coverage["extra_paths"])
+    report_workspace = coverage["report_workspace"]
+    if report_workspace and (not workspace.is_relative_to(root) or workspace == root
+                             or workspace.relative_to(root).as_posix() != report_workspace):
+        raise AuditError("The in-project audit workspace does not match the snapshot's output location.")
+    cache_key = (extras, report_workspace)
+    if cache is not None and cache_key in cache:
+        current, sources = cache[cache_key]
+    else:
+        current, contents = collect(root, extra_paths=[Path(path) for path in extras],
+                                    report_workspace=workspace if report_workspace else None)
+        sources = index_sources(current, contents)["project"]
+        if cache is not None:
+            cache[cache_key] = (current, sources)
+    before = {row["path"]: row for row in original["files"]}
+    after = {row["path"]: row for row in current["files"]}
+    for path in sorted(before.keys() | after.keys()):
+        if before.get(path) != after.get(path):
+            change = "added" if path not in before else "removed" if path not in after else "changed"
+            raise AuditError(f"Audit evidence has {change}: {path!r}. Rescan the current project.")
+    original_gaps, current_gaps = ([gap for gap in inventory["gaps"] if not gap.get("scope_exclusion")
+                                   or gap.get("blocking") or gap.get("tracked")] for inventory in (original, current))
+    if (original_gaps != current_gaps or original["development"] != current["development"]
+            or coverage["git"].get("tracked") != current["coverage"]["git"].get("tracked")):
+        raise AuditError("The project's discovery scope has changed. Rescan the current project.")
+    if snapshot["sources"]["project"] != sources:
+        raise AuditError("The snapshot's text index does not match the current project. Rescan the target.")
+    for path, source in snapshot["sources"]["export"].items():
+        if member_digest(workspace, path) != source["sha256"]:
+            raise AuditError(f"Audit evidence has changed: {path!r}.")
+
+
+def report_documents(snapshot: dict, review: dict) -> dict[str, str]:
+    return {"REPORT.md": render_report(snapshot, review), "EVIDENCE.md": render_evidence(snapshot, review),
+            "EVALUATION-PLAN.md": render_evaluation(review["evaluation"])}
+
+
+def completed_audit(candidate: Path, root: Path, cache: dict | None = None) -> tuple[dict, tuple[str, str]]:
     if candidate.name == "REPORT.md" and candidate.parent.name == "report":
         candidate = candidate.parent.parent
     workspace = existing_directory(candidate)
@@ -141,18 +189,21 @@ def completed_audit(candidate: Path, root: Path) -> tuple[dict, tuple[str, str]]
     try:
         if snapshot["inventory"]["root"] != str(root) or snapshot["inventory"]["coverage"]["scope"] != ".":
             raise AuditError("The audit does not cover this project root.")
-        report = Path("report/REPORT.md")
-        info = member_info(workspace, report)
-        if linked(info) or not stat.S_ISREG(info.st_mode):
-            raise AuditError("The audit report must be a regular file.")
-        review_path = "report/review.json"
-        review = validate_review(workspace_json(workspace, review_path, REVIEW_LIMIT), snapshot)
-        verify_review_inputs(workspace, root, snapshot, review)
+        try:
+            review = validate_review(workspace_json(workspace, "report/review.json", REVIEW_LIMIT), snapshot)
+        except FileNotFoundError as error:
+            raise AuditError("The workspace has no completed audit report.") from error
+        if not review["coverage"]["complete"]:
+            raise AuditError("The audit is incomplete and cannot be used by fix.")
+        for name, content in report_documents(snapshot, review).items():
+            if member_digest(workspace, f"report/{name}") != hashlib.sha256(content.encode("utf-8")).hexdigest():
+                raise AuditError(f"The completed audit's {name} does not match its review.")
+        verify_review_inputs(workspace, root, snapshot, cache)
     except (KeyError, TypeError) as error:
         raise AuditError("The audit contains invalid snapshot or review fields.") from error
     return {"status": "found", "workspace": str(workspace), "root": str(root), "snapshot_id": snapshot["snapshot_id"],
-            "snapshot": str(workspace / "snapshot.json"), "report": str(workspace / report),
-            "review": str(workspace / review_path)}, (snapshot["snapshot_id"], snapshot_digest(review))
+            "snapshot": str(workspace / "snapshot.json"), "report": str(workspace / "report/REPORT.md"),
+            "review": str(workspace / "report/review.json")}, (snapshot["snapshot_id"], snapshot_digest(review))
 
 
 def locate(args: argparse.Namespace) -> dict:
@@ -167,10 +218,11 @@ def locate(args: argparse.Namespace) -> dict:
         locations = [(directory, "*") for directory in report_stores(root, "audits")]
         locations.append((Path(tempfile.gettempdir()), "ai-instructions-*"))
     matches = {}
+    cache = {}
     for directory, pattern in locations:
         for candidate in sorted(directory.expanduser().glob(pattern)):
             try:
-                result, identity = completed_audit(candidate, root)
+                result, identity = completed_audit(candidate, root, cache)
             except (OSError, ValueError, OverflowError, RecursionError, RuntimeError):
                 continue
             matches.setdefault(identity, result)
@@ -200,7 +252,7 @@ def parser() -> argparse.ArgumentParser:
     scanner.add_argument("--allow-tracked-output", action="store_true",
                          help="Allow a project output path when explicitly requested by the maintainer.")
     scanner.set_defaults(operation=scan)
-    renderer = commands.add_parser("render", help="Validate a claim review and create the report and evaluation plan.")
+    renderer = commands.add_parser("render", help="Create a completed audit or record incomplete review progress.")
     renderer.add_argument("workspace", type=Path, help="Audit workspace produced by scan.")
     renderer.add_argument("--review", type=Path, help="Review JSON. Defaults to review.json in the audit workspace.")
     renderer.add_argument("--allow-tracked-output", action="store_true",
